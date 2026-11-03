@@ -5,12 +5,13 @@
 # lib/ need.
 #
 # Usage:
-#   ./install.sh [options]
+#   ./install.sh [options] [tool...]
 #
 # Options:
 #   -n, --dry-run        Print what would happen, change nothing
 #   -f, --force          Move aside whatever sits on a target name, as <name>.bak
 #       --uninstall      Remove the links this script created
+#       --only TOOL      Install only TOOL (and its alias/lib); repeatable, or pass TOOL as positional args
 #       --prefix DIR     Install tools under DIR instead of ~/.local
 #       --config-dir DIR Link configs into DIR instead of ~/.config
 #       --no-config      Leave the config directory alone
@@ -35,9 +36,10 @@ UNINSTALL=0
 WITH_CONFIG=1
 WITH_SKILLS=1
 WITH_ADOC=1
+ONLY_TOOLS=()
 
 usage() {
-	sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -48,6 +50,17 @@ while [ $# -gt 0 ]; do
 	--no-config) WITH_CONFIG=0 ;;
 	--no-skills) WITH_SKILLS=0 ;;
 	--no-adoc) WITH_ADOC=0 ;;
+	--only)
+		IFS=',' read -r -a __only_parts <<<"${2:?--only needs a tool name}"
+		ONLY_TOOLS+=("${__only_parts[@]}")
+		unset __only_parts
+		shift
+		;;
+	--only=*)
+		IFS=',' read -r -a __only_parts <<<"${1#--only=}"
+		ONLY_TOOLS+=("${__only_parts[@]}")
+		unset __only_parts
+		;;
 	--prefix)
 		PREFIX="${2:?--prefix needs a directory}"
 		shift
@@ -64,14 +77,32 @@ while [ $# -gt 0 ]; do
 		usage
 		exit 0
 		;;
-	*)
+	-*)
 		echo "install: unknown option $1" >&2
 		usage >&2
 		exit 2
 		;;
+	*)
+		ONLY_TOOLS+=("$1")
+		;;
 	esac
 	shift
 done
+
+if [ "${#ONLY_TOOLS[@]}" -gt 0 ]; then
+	WITH_CONFIG=0
+	WITH_SKILLS=0
+	WITH_ADOC=0
+	for __t in "${ONLY_TOOLS[@]}"; do
+		if [ "$__t" = adoc ]; then
+			WITH_ADOC=1
+		elif [ ! -e "$REPO/bin/$__t" ]; then
+			echo "install: unknown tool '$__t' (not in bin/)" >&2
+			exit 2
+		fi
+	done
+	unset __t
+fi
 
 BIN="$PREFIX/bin"
 
@@ -104,6 +135,33 @@ linked=0
 skipped=0
 pruned=0
 
+# True when no tool filter is active, or when <name> in bin/ was requested (or
+# shares its target with a requested bin/ entry, e.g. cguard <-> claude-guard).
+want_bin() { # want_bin <name>
+	[ "${#ONLY_TOOLS[@]}" -eq 0 ] && return 0
+	local candidate="$1" want target_c target_w
+	target_c="$(readlink "$REPO/bin/$candidate" 2>/dev/null || printf '%s' "$candidate")"
+	for want in "${ONLY_TOOLS[@]}"; do
+		[ "$candidate" = "$want" ] && return 0
+		target_w="$(readlink "$REPO/bin/$want" 2>/dev/null || printf '%s' "$want")"
+		[ "$target_c" = "$target_w" ] && return 0
+	done
+	return 1
+}
+
+want_lib() { # want_lib <lib dir name>
+	[ "${#ONLY_TOOLS[@]}" -eq 0 ] && return 0
+	local lib="$1" want target
+	for want in "${ONLY_TOOLS[@]}"; do
+		[ "$lib" = "$want" ] && return 0
+		target="$(readlink "$REPO/bin/$want" 2>/dev/null || true)"
+		case "$target" in
+		"../lib/$lib/"*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
 # One link per entry of <source>, named after it. Directories are linked whole:
 # ~/.config/helix becomes a link to config/helix, so new files inside it land in
 # this checkout rather than beside it.
@@ -114,6 +172,9 @@ link_tree() { # link_tree <source dir> <destination dir> <what left behind means
 	for target in "$src"/*; do
 		[ -e "$target" ] || continue
 		name="$(basename "$target")"
+		if [ "$src" = "$REPO/bin" ] && ! want_bin "$name"; then
+			continue
+		fi
 		link="$dst/$name"
 
 		if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
@@ -194,6 +255,7 @@ for pkg in "$REPO"/lib/*/package.json; do
 	[ -e "$pkg" ] || continue
 	dir="$(dirname "$pkg")"
 	name="$(basename "$dir")"
+	want_lib "$name" || continue
 	# Raycast exists only on macOS; elsewhere its extension is dead weight
 	if [ "$name" = raycast ] && [ "$(uname -s)" != Darwin ]; then
 		say "  skip     raycast (Raycast is macOS-only)"
@@ -239,25 +301,27 @@ fi
 
 # ------------------------------------------------------------------- checkups
 
-say "checking what the tools need"
-check() { # check <command> <who needs it>
-	if command -v "$1" >/dev/null 2>&1; then
-		say "  ok       $1 — $2"
-	else
-		say "  missing  $1 — $2"
-	fi
-}
-check bun "glab-mrs, adoc, mcz"
-check glab "glab-mrs"
-check magick "mcz"
-check ffmpeg "mcz"
-check ffprobe "mcz"
-check claude "git-ai-commit"
-check git "git-ai-commit"
-check obscura "ofetch"
-check shasum "ofetch"
-check prlctl "tauri-win, prl-win-run"
-check cargo "tauri-win"
+if [ "${#ONLY_TOOLS[@]}" -eq 0 ]; then
+	say "checking what the tools need"
+	check() { # check <command> <who needs it>
+		if command -v "$1" >/dev/null 2>&1; then
+			say "  ok       $1 — $2"
+		else
+			say "  missing  $1 — $2"
+		fi
+	}
+	check bun "glab-mrs, adoc, mcz, claude-guard"
+	check glab "glab-mrs"
+	check magick "mcz"
+	check ffmpeg "mcz"
+	check ffprobe "mcz"
+	check claude "git-ai-commit"
+	check git "git-ai-commit"
+	check obscura "ofetch"
+	check shasum "ofetch"
+	check prlctl "tauri-win, prl-win-run"
+	check cargo "tauri-win"
+fi
 
 case ":$PATH:" in
 *":$BIN:"*) ;;

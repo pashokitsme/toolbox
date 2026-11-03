@@ -1,0 +1,14 @@
+{
+	"name": "claude-guard",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"description": "Local telemetry and tracker firewall for Claude Desktop and Claude Code",
+	"bin": {
+		"claude-guard": "./main.ts",
+		"cguard": "./main.ts"
+	},
+	"devDependencies": {
+		"@types/bun": "latest"
+	}
+}

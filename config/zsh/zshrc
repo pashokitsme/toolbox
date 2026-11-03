@@ -20,6 +20,7 @@ path=("$HOME/.local/bin" "$HOME/.bun/bin" $path)
 typeset -U path
 
 (( $+commands[ccp] )) && eval "$(ccp --shell-init)"
+(( $+commands[cguard] )) && eval "$(cguard --shell-init)"
 
 # aliases — the ones that shadow a standard command only when the replacement exists
 (( $+commands[eza] )) && alias ls="eza -A -s type"

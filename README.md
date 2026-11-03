@@ -7,6 +7,7 @@ installed tool, config or skill changes with it.
 
 ```sh
 ./install.sh                    # link everything, install lib/ dependencies and adoc
+./install.sh --only claude-guard # install only one tool (and its alias + lib/ deps), skip configs & skills
 ./install.sh --dry-run          # print the plan, change nothing
 ./install.sh --force            # move whatever sits on a target name to <name>.bak
 ./install.sh --uninstall        # remove every link that points into this checkout
@@ -23,6 +24,8 @@ installed tool, config or skill changes with it.
 - **`glmr`** — `glab-mrs` under a shorter name — the same tool, for `glmr 3614`.
 - **`adoc`** — Car parts off autodoc.ru without a browser: search by part number or name, product card with rating and reviews, seller prices and delivery times, and your own basket, favorites and orders. Not linked from here — [its own tool](https://github.com/pashokitsme/adoc), which `install.sh` installs with `bun install -g`.
 - **`ccp`** — Claude Code account profiles: several logins on this machine that share everything else — sessions, settings, skills, plugins — so moving between accounts is `ccp use <name>` instead of logging out and back in. Switches the command line and the Claude Desktop app together (the app restarts). Needs `eval "$(ccp --shell-init)"` in `~/.zshrc`, a one-time `ccp migrate <name>` with Claude quit, and one login per profile in each.
+- **`claude-guard`** — Privacy and telemetry firewall for Claude Desktop and Claude Code CLI: routes both through a local filter proxy (`127.0.0.1:8899`, managed as a `launchd` agent, plus `eval "$(cguard --shell-init)"` in `~/.zshrc` for terminal `claude`) that drops Datadog logs/RUM, `event_logging/v2/batch` (`tengu_*`), Sentry, Intercom, Segment and Stripe fingerprinting while letting chat, auth, auto-updates and Remote Control through. Shows live blocked/allowed counters (`status`), top blocked event names (`events`), and request logs (`log`), and turns the proxy on or off (`on` / `off`).
+- **`cguard`** — `claude-guard` under a shorter name — the same tool, for `cguard status` or `cguard off`.
 - **`gh-notif-prune`** — Marks GitHub notifications about closed issues and pull requests as done, so they leave the inbox; `--dry-run` lists them first, `--repo` and `--reason` narrow it down.
 - **`git-ai-commit`** — Stages everything, writes the commit message with Claude from the staged diff, commits and pushes.
 - **`gxurl`** — A Gramax link in, the same page in the enterprise app (`-e`) or back in the regular one (`-r`), or the article's path inside the catalog (`-p`) out; addresses and the storage come from `GXURL_*` variables; a small picker asks which when none is given. Takes the link as an argument, from stdin or from the clipboard, and puts the result on the clipboard.
