@@ -8,16 +8,28 @@ export PATH="/root/.local/bin:/root/.bun/bin:$PATH"
 failed=0
 bad() { echo "FAIL $*"; failed=$((failed + 1)); }
 
-for c in tailscale tailscaled tshark nethogs arp-scan lldpd mosh fio gdu \
+for c in tailscale tailscaled avahi-daemon sshd tshark nethogs arp-scan lldpd mosh fio gdu \
 	trip gping bandwhich nload termshark wavemon fping ipcalc nbtscan snmpwalk testssl ngrep \
 	ghostty hx zellij yazi starship btop fzf rg fd bat eza delta gh glab bun jq \
-	zoxide lazygit ffmpeg magick claude ccp glab-mrs glmr git-ai-commit; do
+	zoxide lazygit ffmpeg magick claude agy ccp glab-mrs glmr git-ai-commit rescue-ssh; do
 	command -v "$c" >/dev/null || bad "command missing: $c"
 done
 
 systemctl is-active --quiet tailscaled || bad "tailscaled is not running"
-iptables -S INPUT | grep -q -- '-i tailscale0 -j ACCEPT' || bad "iptables: tailscale0 not accepted"
-ip6tables -S INPUT | grep -q -- '-i tailscale0 -j ACCEPT' || bad "ip6tables: tailscale0 not accepted"
+systemctl is-active --quiet sshd || bad "sshd is not running"
+systemctl is-active --quiet avahi-daemon || bad "avahi-daemon is not running"
+[ "$(hostname)" = rescue-usb ] || bad "hostname is $(hostname), expected rescue-usb"
+for tbl in iptables ip6tables; do
+	"$tbl" -S INPUT | grep -q -- '-i tailscale0 -j ACCEPT' || bad "$tbl: tailscale0 not accepted"
+	"$tbl" -S INPUT | grep -q -- '--dport 22 ' || bad "$tbl: SSH (22/tcp) not accepted"
+	"$tbl" -S INPUT | grep -q -- '--dport 5353 -j ACCEPT' || bad "$tbl: mDNS (5353/udp) not accepted"
+done
+sshd_cfg=$(sshd -T 2>/dev/null)
+grep -iqx 'permitrootlogin prohibit-password' <<<"$sshd_cfg" || bad "sshd: permitrootlogin is not prohibit-password"
+grep -iqx 'passwordauthentication no' <<<"$sshd_cfg" || bad "sshd: passwordauthentication is not no"
+[ "$(stat -c %a /root/.ssh 2>/dev/null)" = 700 ] || bad "/root/.ssh is not mode 700"
+[ "$(stat -c %a /root/.ssh/authorized_keys 2>/dev/null)" = 600 ] || bad "/root/.ssh/authorized_keys is not mode 600"
+grep -q '^ssh-ed25519 ' /root/.ssh/authorized_keys 2>/dev/null || bad "/root/.ssh/authorized_keys lacks ed25519 key"
 
 grep -q '^Server = https://mirror.surf/archlinux-archive/repos/' /etc/pacman.d/mirrorlist-snapshot ||
 	bad "snapshot mirrorlist lacks mirror.surf"
@@ -31,9 +43,11 @@ pacman -Si nginx >/dev/null 2>&1 || bad "pacman sync database missing"
 [ "$(git -C /root/toolbox remote get-url origin 2>/dev/null)" = https://github.com/pashokitsme/toolbox ] ||
 	bad "/root/toolbox is not a toolbox clone"
 claude --version >/dev/null 2>&1 || bad "claude does not run"
+agy --version >/dev/null 2>&1 || bad "agy does not run"
 
 [ "$(getent passwd root | cut -d: -f7)" = /bin/zsh ] || bad "root shell is not zsh"
 [ "$(zsh -c 'echo $IS_SANDBOX')" = 1 ] || bad "IS_SANDBOX is not set for root"
+zsh -c 'command -v agy >/dev/null && command -v claude >/dev/null' || bad "non-interactive zsh PATH lacks agy/claude"
 err=$(zsh -i -c exit 2>&1 >/dev/null)
 [ -z "$err" ] || bad "zsh -i prints on stderr: $err"
 aliases=$(zsh -i -c 'alias cd ls cat grep lg' 2>/dev/null)
@@ -55,7 +69,10 @@ cfg_err=$(ghostty +validate-config 2>&1) || bad "ghostty config: $cfg_err"
 [ "$(stat -c %a /root)" = 750 ] || bad "/root is $(stat -c %a /root), SystemRescue has 750"
 [ -s /root/Desktop/guide.md ] || bad "guide.md missing from the desktop"
 command -v guide >/dev/null || bad "guide command missing"
-grep -q "^@/root/Desktop/guide.md$" /root/.claude/CLAUDE.md 2>/dev/null || bad "Claude's CLAUDE.md does not pull in the guide"
+[ -s /root/AGENTS.md ] || bad "/root/AGENTS.md missing"
+grep -q "^@/root/Desktop/guide.md$" /root/AGENTS.md 2>/dev/null || bad "/root/AGENTS.md does not pull in the guide"
+[ "$(readlink -f /root/.claude/CLAUDE.md 2>/dev/null)" = /root/AGENTS.md ] || bad "/root/.claude/CLAUDE.md does not point to /root/AGENTS.md"
+[ "$(readlink -f /root/.gemini/GEMINI.md 2>/dev/null)" = /root/AGENTS.md ] || bad "/root/.gemini/GEMINI.md does not point to /root/AGENTS.md"
 command -v os-prober >/dev/null || bad "os-prober missing"
 command -v glxinfo >/dev/null || bad "glxinfo missing (rescue-terminal asks it for the OpenGL version)"
 

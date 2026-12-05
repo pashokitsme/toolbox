@@ -4,6 +4,7 @@
 # (bun is not here: chroot.sh installs its baseline build, which needs no AVX2.)
 
 # network
+avahi
 tailscale
 wireshark-cli
 nethogs

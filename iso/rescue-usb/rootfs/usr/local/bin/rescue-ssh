@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Shows how to SSH into this rescue-usb machine from another computer (e.g. a Mac
+# running an AI agent). Prints hostname (.local mDNS), LAN/Tailscale IPs, and
+# service status.
+set -u
+
+host=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo rescue-usb)
+sshd_state=$(systemctl is-active sshd.service 2>/dev/null || echo unknown)
+avahi_state=$(systemctl is-active avahi-daemon.service 2>/dev/null || echo unknown)
+ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+
+printf 'Host:      %s.local\n' "$host"
+printf 'Services:  sshd=%s  avahi=%s\n' "$sshd_state" "$avahi_state"
+printf 'LAN IPs:\n'
+ip -4 -br addr show scope global 2>/dev/null | awk '{printf "  %-12s %s\n", $1, $3}' || true
+if [ -n "$ts_ip" ]; then
+	printf 'Tailscale: %s\n' "$ts_ip"
+fi
+
+echo
+echo "Connect from the Mac (using ~/.ssh/config):"
+echo "  ssh rescue-usb"
+echo "Connect from another machine (key is on the USB stick in ssh/rescue-usb):"
+echo "  ssh -i rescue-usb -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${host}.local"
+if [ -n "$ts_ip" ]; then
+	echo "  ssh -i rescue-usb -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${ts_ip}"
+fi

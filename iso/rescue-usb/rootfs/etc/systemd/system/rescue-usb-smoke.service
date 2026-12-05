@@ -1,8 +1,8 @@
 [Unit]
 Description=rescue-usb smoke check (only with rescue_usb_smoke=1)
 ConditionKernelCommandLine=rescue_usb_smoke=1
-After=sysrescue-initialize-whilenet.service tailscaled.service iptables.service ip6tables.service
-Wants=tailscaled.service
+After=sysrescue-initialize-whilenet.service tailscaled.service sshd.service avahi-daemon.service iptables.service ip6tables.service
+Wants=tailscaled.service sshd.service avahi-daemon.service
 
 [Service]
 Type=oneshot

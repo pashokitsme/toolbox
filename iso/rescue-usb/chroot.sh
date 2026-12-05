@@ -72,12 +72,23 @@ say "helix answers to hx, as on the Mac (Arch names the binary helix)"
 ln -sf /usr/bin/helix /usr/local/bin/hx
 
 say "services"
-systemctl enable tailscaled.service rescue-usb-smoke.service
+systemctl enable tailscaled.service sshd.service avahi-daemon.service rescue-usb-smoke.service
+grep -q 'rescue-usb' /etc/hosts || printf '127.0.1.1        rescue-usb\n' >>/etc/hosts
 
-say "firewall: accept tailscale0"
+say "ssh: key-only access and strict permissions"
+grep -q '^Include /etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config ||
+	die "/etc/ssh/sshd_config: missing Include /etc/ssh/sshd_config.d/*.conf"
+chmod 700 /root/.ssh
+chmod 600 /root/.ssh/authorized_keys
+ssh_tmp=$(mktemp -d)
+ssh-keygen -q -t ed25519 -N "" -f "$ssh_tmp/host_key"
+sshd -t -h "$ssh_tmp/host_key"
+rm -rf "$ssh_tmp"
+
+say "firewall: accept tailscale0, SSH (22/tcp), and mDNS (5353/udp)"
 for f in /etc/iptables/iptables.rules /etc/iptables/ip6tables.rules; do
 	grep -qx -- '-A INPUT -j LOGDROP' "$f" || die "$f: no '-A INPUT -j LOGDROP' to insert before"
-	sed -i 's/^-A INPUT -j LOGDROP$/-A INPUT -i tailscale0 -j ACCEPT\n&/' "$f"
+	sed -i 's/^-A INPUT -j LOGDROP$/-A INPUT -i tailscale0 -j ACCEPT\n-A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW -j ACCEPT\n-A INPUT -p udp --dport 5353 -j ACCEPT\n&/' "$f"
 done
 
 say "XFCE: terminal is rescue-terminal"
@@ -110,6 +121,14 @@ bun --version
 say "Claude Code"
 curl -fsSL https://claude.ai/install.sh | bash
 /root/.local/bin/claude --version
+
+say "Antigravity CLI (agy)"
+# Save .zshrc: the installer's `agy install` step appends PATH exports that
+# /root/.zshenv and config/zsh/zshrc already handle cleanly.
+cp /root/.zshrc /var/tmp/rescue-usb/zshrc.orig
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+mv /var/tmp/rescue-usb/zshrc.orig /root/.zshrc
+/root/.local/bin/agy --version
 
 say "toolbox"
 (cd /root/toolbox && PATH="/root/.local/bin:/root/.bun/bin:$PATH" ./install.sh --no-adoc)

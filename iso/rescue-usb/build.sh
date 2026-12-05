@@ -24,7 +24,7 @@ KEY_FPR=0FF11AF081E98345594812037091115F8320B897
 CDN=https://fastly-cdn.system-rescue.org/releases
 SOURCES=https://gitlab.com/systemrescue/systemrescue-sources
 TAGS_API='https://gitlab.com/api/v4/projects/systemrescue%2Fsystemrescue-sources/repository/tags?per_page=20'
-DEPS=(arch-install-scripts squashfs-tools libisoburn git jq gnupg rsync patch curl)
+DEPS=(arch-install-scripts squashfs-tools libisoburn git jq gnupg rsync patch curl busybox python)
 if [ -n "${FAST:-}" ]; then
 	SFS_OPTS=(-comp zstd -Xcompression-level 5)
 else
@@ -72,6 +72,38 @@ fetch_verified() {
 		die "$iso: signed, but not by $KEY_FPR"
 	say "$iso: sha512 and signature ok" >&2
 	printf '%s\n' "$dir/$iso"
+}
+
+# repack_initrd IMG — SystemRescue 11.02+ compresses the XZ tail of sysresccd.img
+# with a 128 MiB LZMA2 dictionary, which older Ventoy's busybox xzcat cannot
+# decode (`xzcat: corrupted data` -> `INIT NOT FOUND`). Recompress only the XZ
+# tail with a standard 8 MiB dictionary and verify it with busybox xzcat.
+repack_initrd() {
+	local img=$1 dir off
+	[ -f "$img" ] || die "no initrd at $img — SystemRescue changed its layout"
+	off=$(python3 -c '
+import sys
+d = open(sys.argv[1], "rb").read()
+idx = 0
+while d[idx:idx+6] == b"070701":
+    t = d.find(b"TRAILER!!!\x00", idx)
+    if t < 0:
+        raise SystemExit("unterminated early cpio in initrd")
+    idx = (t + 11 + 3) & ~3
+    while idx < len(d) and d[idx] == 0:
+        idx += 1
+if d[idx:idx+6] != b"\xfd7zXZ\x00":
+    raise SystemExit(f"expected XZ stream at offset {idx}, got {d[idx:idx+16]!r}")
+print(idx)
+' "$img")
+	dir=$(mktemp -d)
+	head -c "$off" "$img" >"$dir/part0.cpio"
+	tail -c "+$((off + 1))" "$img" | xz -dc | xz --check=crc32 -T0 -6 >"$dir/part1.xz"
+	busybox xzcat "$dir/part1.xz" >/dev/null ||
+		{ rm -rf "$dir"; die "recompressed initrd failed busybox xzcat verification"; }
+	cat "$dir/part0.cpio" "$dir/part1.xz" >"$img.new"
+	mv "$img.new" "$img"
+	rm -rf "$dir"
 }
 
 cleanup() {
@@ -135,6 +167,9 @@ main() {
 	mksquashfs "$ROOT" "$sfs" -noappend -quiet "${SFS_OPTS[@]}"
 	(cd "$(dirname "$sfs")" && sha512sum airootfs.sfs >airootfs.sha512)
 	rm -rf "$ROOT"
+
+	say "repacking the initramfs for Ventoy compatibility (8 MiB LZMA2 dict)"
+	repack_initrd "$build/iso/filesystem/sysresccd/boot/x86_64/sysresccd.img"
 
 	install -m 0644 "$HERE"/sysrescue.d/*.yaml "$build/iso/filesystem/sysrescue.d/"
 	mkdir -p "$OUT"
