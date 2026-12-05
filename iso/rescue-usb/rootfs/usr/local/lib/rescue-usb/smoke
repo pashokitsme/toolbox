@@ -10,7 +10,7 @@ bad() { echo "FAIL $*"; failed=$((failed + 1)); }
 
 for c in tailscale tailscaled avahi-daemon sshd tshark nethogs arp-scan lldpd mosh fio gdu \
 	trip gping bandwhich nload termshark wavemon fping ipcalc nbtscan snmpwalk testssl ngrep \
-	ghostty hx zellij yazi starship btop fzf rg fd bat eza delta gh glab bun jq \
+	ghostty zed zeditor hx zellij yazi starship btop fzf rg fd bat eza delta gh glab bun jq \
 	zoxide lazygit ffmpeg magick claude agy ccp glab-mrs glmr git-ai-commit rescue-ssh; do
 	command -v "$c" >/dev/null || bad "command missing: $c"
 done
@@ -58,6 +58,14 @@ done
 
 # ghostty needs real OpenGL drivers: SystemRescue's mesa-minimal ships none at all
 pacman -Q mesa >/dev/null 2>&1 || bad "mesa is not installed (mesa-minimal has no OpenGL drivers)"
+pacman -Q vulkan-swrast >/dev/null 2>&1 || bad "vulkan-swrast is not installed (Zed needs a Vulkan fallback)"
+for m in text/plain text/markdown application/json text/x-python text/x-shellscript; do
+	[ "$(xdg-mime query default "$m" 2>/dev/null)" = dev.zed.Zed.desktop ] ||
+		bad "MIME $m is not associated with Zed"
+done
+hx_theme=$(sed -n 's/^theme = "\(.*\)"/\1/p' /root/.config/helix/config.toml 2>/dev/null)
+[ -n "$hx_theme" ] && [ -f "/root/.config/helix/themes/$hx_theme.toml" ] ||
+	bad "helix theme '$hx_theme' not found in /root/.config/helix/themes"
 cfg_err=$(ghostty +validate-config 2>&1) || bad "ghostty config: $cfg_err"
 [ -z "$cfg_err" ] || bad "ghostty config: $cfg_err"
 # grml's global zshrc redraws its prompt in precmd, so look after the precmd hooks ran

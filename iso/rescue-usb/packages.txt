@@ -29,6 +29,11 @@ ngrep
 mesa
 # glxinfo: rescue-terminal checks the OpenGL version before starting ghostty
 mesa-utils
+# Vulkan drivers for Zed (GPUI): Intel, AMD, Nouveau, plus software Lavapipe fallback
+vulkan-intel
+vulkan-radeon
+vulkan-nouveau
+vulkan-swrast
 
 # disks
 fio
@@ -38,6 +43,7 @@ os-prober
 
 # everyday
 ghostty
+zed
 helix
 zellij
 yazi

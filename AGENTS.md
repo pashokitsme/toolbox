@@ -109,10 +109,12 @@ in the image (`rootfs/usr/local/lib/rescue-usb/smoke`) and runs on
 Under Rosetta pacman runs with `--disable-sandbox` (no seccomp there), and
 anything handed into the chroot goes through `/var/tmp`, since `arch-chroot`
 mounts its own `/tmp`. SystemRescue's quirks the image works around: its
-`mesa-minimal` has no OpenGL drivers (ghostty needs the real `mesa`), its global
+`mesa-minimal` has no OpenGL drivers (ghostty needs the real `mesa`, and Zed
+needs Vulkan drivers + `vulkan-swrast` fallback), its global
 zshrc is grml's, whose prompt `config/zsh/zshrc` switches off for starship, Arch
-names helix `helix` (the image links `hx`), and Arch's bun needs AVX2 (the image
-takes bun's baseline build). `install.sh` skips `lib/raycast` off macOS.
+names helix `helix` and Zed `zeditor` (the image links `hx` and `zed`, and sets
+Zed as default handler in `/root/.config/mimeapps.list` for text/source MIME
+types), and Arch's bun needs AVX2 (the image takes bun's baseline build). `install.sh` skips `lib/raycast` off macOS.
 `sshd` (key-only via `rootfs/root/.ssh/authorized_keys`, public key only) and
 `avahi-daemon` (`rescue-usb.local`) are enabled with TCP/22 and UDP/5353 open
 in iptables alongside `tailscale0`, so an agent on another machine can `ssh

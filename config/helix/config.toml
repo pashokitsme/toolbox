@@ -1,4 +1,4 @@
-theme = "/Users/pavel.smirnov/.config/helix/themes/edge_neon"
+theme = "edge_neon"
 
 [editor]
 true-color = true

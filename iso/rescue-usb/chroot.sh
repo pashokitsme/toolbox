@@ -57,7 +57,7 @@ say "installing packages"
 # a build log with hundreds of lines; the build uses a copy of pacman.conf with
 # a quiet curl, and the image keeps the meter — it is pacman's only progress bar
 quiet_conf=/var/tmp/rescue-usb/pacman-quiet.conf
-sed 's|^\(XferCommand = .*/curl\) |\1 --silent --show-error |' /etc/pacman.conf >"$quiet_conf"
+sed 's|^\(XferCommand = .*/curl\) |\1 --silent --show-error --retry 5 --retry-all-errors --connect-timeout 15 --speed-limit 10000 --speed-time 30 |' /etc/pacman.conf >"$quiet_conf"
 grep -q '^XferCommand = .*/curl --silent --show-error ' "$quiet_conf" ||
 	die "/etc/pacman.conf: no curl XferCommand to quiet down"
 pacman_opts+=(--config "$quiet_conf")
@@ -67,9 +67,95 @@ pacman "${pacman_opts[@]}" -Sy --noconfirm
 # which --noconfirm alone would refuse
 pacman "${pacman_opts[@]}" -S --needed --noconfirm --ask 4 "${packages[@]}"
 
-say "helix answers to hx, as on the Mac (Arch names the binary helix)"
+say "helix answers to hx, and zed to zed (Arch names them helix and zeditor)"
 [ -x /usr/bin/helix ] || die "/usr/bin/helix is missing"
 ln -sf /usr/bin/helix /usr/local/bin/hx
+[ -x /usr/bin/zeditor ] || die "/usr/bin/zeditor is missing"
+ln -sf /usr/bin/zeditor /usr/local/bin/zed
+
+say "MIME associations: Zed for text, config, and source files"
+[ -f /usr/share/applications/dev.zed.Zed.desktop ] || die "dev.zed.Zed.desktop is missing"
+mimeapps=/root/.config/mimeapps.list
+[ -f "$mimeapps" ] || die "$mimeapps is missing"
+grep -q '^\[Default Applications\]' "$mimeapps" || die "$mimeapps: missing [Default Applications]"
+grep -q '^\[Added Associations\]' "$mimeapps" || die "$mimeapps: missing [Added Associations]"
+zed_mimes=(
+	text/plain
+	text/markdown
+	text/x-markdown
+	text/css
+	text/csv
+	text/tab-separated-values
+	text/javascript
+	text/typescript
+	text/jsx
+	text/tsx
+	text/xml
+	text/yaml
+	text/x-yaml
+	text/x-toml
+	text/x-shellscript
+	text/x-python
+	text/x-python3
+	text/x-csrc
+	text/x-chdr
+	text/x-c++src
+	text/x-c++hdr
+	text/x-c
+	text/x-c++
+	text/rust
+	text/x-rust
+	text/x-go
+	text/x-java
+	text/x-csharp
+	text/x-kotlin
+	text/x-swift
+	text/x-ruby
+	text/x-php
+	text/x-lua
+	text/x-sql
+	text/x-diff
+	text/x-patch
+	text/x-makefile
+	text/x-cmake
+	text/x-dockerfile
+	text/x-log
+	text/x-ini
+	text/x-systemd-unit
+	text/x-config
+	text/x-scss
+	text/x-sass
+	text/x-less
+	application/json
+	application/xml
+	application/yaml
+	application/x-yaml
+	application/toml
+	application/javascript
+	application/x-javascript
+	application/typescript
+	application/x-shellscript
+	application/x-sh
+	application/x-zerosize
+	application/x-ruby
+	application/x-perl
+	application/x-php
+	application/sql
+	application/x-desktop
+	application/x-awk
+	application/x-sed
+	application/x-wine-extension-ini
+)
+{
+	echo "[Default Applications]"
+	awk '/^\[Default Applications\]/{f=1;next} /^\[/{f=0} f && NF' "$mimeapps"
+	printf '%s=dev.zed.Zed.desktop\n' "${zed_mimes[@]}"
+	echo
+	echo "[Added Associations]"
+	awk '/^\[Added Associations\]/{f=1;next} /^\[/{f=0} f && NF' "$mimeapps"
+	printf '%s=dev.zed.Zed.desktop;\n' "${zed_mimes[@]}"
+} >"$mimeapps.new"
+mv "$mimeapps.new" "$mimeapps"
 
 say "services"
 systemctl enable tailscaled.service sshd.service avahi-daemon.service rescue-usb-smoke.service

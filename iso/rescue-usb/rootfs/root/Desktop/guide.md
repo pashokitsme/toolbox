@@ -37,7 +37,7 @@
 | Что сейчас пишет ядро (вставил диск, флешку, кабель) | `dmesg -Tw` |
 | Температуры и вентиляторы | `sensors` |
 
-Графика: GParted (разделы), GSmartControl (SMART), Firefox, FeatherPad.
+Графика: GParted (разделы), GSmartControl (SMART), Zed (редактор), Firefox, FeatherPad.
 
 ## 2. Не загружается ОС
 
