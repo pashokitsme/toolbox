@@ -57,6 +57,10 @@ so Claude picks it up in every project.
 
 - **`iso/rescue-usb`** — SystemRescue for the Ventoy stick with my packages, this toolbox, tailscale, key-only SSH + mDNS (`rescue-usb.local`), `agy` and Claude Code baked in. A guide to its tools by situation sits on its desktop (`guide` in a terminal), and `/root/AGENTS.md` pulls it in for local and remote agents. `docker-build.sh` builds it on the Mac, `qemu.sh` boots it; the `rescue-usb` workflow (run by hand) builds and smoke-tests it and leaves the ISO as an artifact.
 
+## Windows
+
+- **`win/capslang`** — Minimal Rust CapsLock keyboard layout switcher for Windows (`CapsLock` switches layout silently without the Win11 HUD, `Shift+CapsLock` toggles real CapsLock, runs elevated via logon Scheduled Task so it also works in Administrator windows). `win/install.ps1` installs/uninstalls on Windows; `win/deploy.sh <host>` cross-compiles on macOS and deploys over SSH.
+
 ## Raycast
 
 `lib/raycast` is the Toolbox extension for Raycast; `install.sh` leaves Raycast

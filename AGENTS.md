@@ -21,6 +21,7 @@ one-liner stopped being true.
 | `config/<app>` | Application configs, one entry per `~/.config` name — a whole directory (`config/helix`) or a single file (`config/starship.toml`). |
 | `skills/<name>/` | Claude skills, one directory per skill with a `SKILL.md`. Linked into `~/.claude/skills`, so they apply in every project, not just this one. |
 | `iso/<image>/` | Bootable images built from this checkout. Not linked anywhere by `install.sh`; each has its own build script and workflow. |
+| `win/` | Windows-only utilities (e.g. `win/capslang`) with their own `install.ps1` and Mac cross-build/deploy helper `deploy.sh`. Not linked by `install.sh`. |
 | `install.sh` | Links `bin/*` into `$PREFIX/bin` (default `~/.local`), `config/*` into `$XDG_CONFIG_HOME` (default `~/.config`) and `skills/*` into `~/.claude/skills`, installs `lib/` dependencies, reports missing external commands. |
 
 Adding a tool: drop a single executable file in `bin/`, or put the package in
