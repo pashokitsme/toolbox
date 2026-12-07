@@ -64,6 +64,7 @@ so Claude picks it up in every project.
 ## Patches
 
 - **`patches/parallels`** — `patch.sh` kills the "Parallels Desktop Update" prompt window by patching two functions in `libPrlGui.3.dylib` (arm64 slice) to `mov w0,#0; ret`; `--check` reports state, `--restore` puts the original back. `report.md` carries the full RE analysis, so a future Parallels update can be re-patched without redoing the research.
+- **`patches/shottr`** — `patch.sh` cracks Shottr: the license predicate returns true (all "after license activation" features unlocked) and the startup intro overlays are suppressed. `report.md` carries the RE analysis for re-patching after updates.
 
 ## Raycast
 
