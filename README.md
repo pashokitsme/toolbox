@@ -61,6 +61,10 @@ so Claude picks it up in every project.
 
 - **`win/capslang`** — Minimal Rust CapsLock keyboard layout switcher for Windows (`CapsLock` switches layout silently without the Win11 HUD, `Shift+CapsLock` toggles real CapsLock, runs elevated via logon Scheduled Task so it also works in Administrator windows). `win/install.ps1` installs/uninstalls on Windows; `win/deploy.sh <host>` cross-compiles on macOS and deploys over SSH.
 
+## Patches
+
+- **`patches/parallels`** — `patch.sh` kills the "Parallels Desktop Update" prompt window by patching two functions in `libPrlGui.3.dylib` (arm64 slice) to `mov w0,#0; ret`; `--check` reports state, `--restore` puts the original back. `report.md` carries the full RE analysis, so a future Parallels update can be re-patched without redoing the research.
+
 ## Raycast
 
 `lib/raycast` is the Toolbox extension for Raycast; `install.sh` leaves Raycast
