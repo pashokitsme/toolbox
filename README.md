@@ -52,6 +52,7 @@ Every entry of `skills/` is linked into `~/.claude/skills` under the same name,
 so Claude picks it up in every project.
 
 - **`obscura`** — When to use the obscura headless browser and `ofetch` over `WebFetch`, `WebSearch` or Playwright, which of the 37 `browser_*` MCP tools to reach for and which of them are quietly broken, and the places obscura's own docs disagree with the shipped binary.
+- **`zword`** — Primary static reverse engineering workflow using the `zword` CLI ahead of Ghidra, Rizin, and REA for supported binaries, bytecode, Apple platforms, and Cortex-M firmware, with fallback boundaries and `--store` hygiene.
 
 ## Images
 
