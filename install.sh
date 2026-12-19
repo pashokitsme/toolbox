@@ -18,6 +18,8 @@
 #       --skills-dir DIR Link skills into DIR instead of ~/.claude/skills
 #       --no-skills      Leave the skills directory alone
 #       --no-adoc        Skip installing adoc and its agent skill
+#       --no-private     Skip private external repos (e.g. avito)
+#       --repos-dir DIR  Clone private repos under DIR (default ~/.local/share/toolbox/repos)
 #   -h, --help           Show this help and exit
 #
 # Links are relative to nothing — they point at this checkout, so editing a
@@ -30,16 +32,34 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 SKILLS_DIR="$HOME/.claude/skills"
+PRIVATE_REPOS_DIR="${TOOLBOX_REPOS_DIR:-$HOME/.local/share/toolbox/repos}"
+PRIVATE_REPOS_DIR_EXPLICIT="${TOOLBOX_REPOS_DIR:+1}"
 DRY_RUN=0
 FORCE=0
 UNINSTALL=0
 WITH_CONFIG=1
 WITH_SKILLS=1
 WITH_ADOC=1
+WITH_PRIVATE=1
 ONLY_TOOLS=()
 
+# Private external repositories (not part of this checkout).
+# Format: "<name>|<git_url>|<bin:relpath,...>|<skill:relpath,...>"
+# Each repo is fetched/cloned non-interactively; if access is denied or missing,
+# it is skipped cleanly so install.sh still finishes with exit 0.
+PRIVATE_REPOS=(
+	"avito|https://github.com/pashokitsme/avito.git|avito:bin/avito.ts,adoc-avito:src/adoc-provider/main.ts|avito:skills/avito"
+)
+if [ -n "${TOOLBOX_PRIVATE_REPOS:-}" ]; then
+	PRIVATE_REPOS=()
+	while IFS= read -r __entry; do
+		[ -n "$__entry" ] && PRIVATE_REPOS+=("$__entry")
+	done <<<"$TOOLBOX_PRIVATE_REPOS"
+	unset __entry
+fi
+
 usage() {
-	sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -50,6 +70,12 @@ while [ $# -gt 0 ]; do
 	--no-config) WITH_CONFIG=0 ;;
 	--no-skills) WITH_SKILLS=0 ;;
 	--no-adoc) WITH_ADOC=0 ;;
+	--no-private) WITH_PRIVATE=0 ;;
+	--repos-dir)
+		PRIVATE_REPOS_DIR="${2:?--repos-dir needs a directory}"
+		PRIVATE_REPOS_DIR_EXPLICIT=1
+		shift
+		;;
 	--only)
 		IFS=',' read -r -a __only_parts <<<"${2:?--only needs a tool name}"
 		ONLY_TOOLS+=("${__only_parts[@]}")
@@ -89,13 +115,33 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
+is_private_tool() { # is_private_tool <name>
+	[ "${#PRIVATE_REPOS[@]}" -gt 0 ] || return 1
+	local needle="$1" entry rname _url bins _skills pair bname
+	for entry in "${PRIVATE_REPOS[@]}"; do
+		IFS='|' read -r rname _url bins _skills <<<"$entry"
+		[ "$needle" = "$rname" ] && return 0
+		if [ -n "$bins" ]; then
+			IFS=',' read -r -a __bin_pairs <<<"$bins" || true
+			for pair in "${__bin_pairs[@]}"; do
+				bname="${pair%%:*}"
+				[ "$needle" = "$bname" ] && return 0
+			done
+		fi
+	done
+	return 1
+}
+
 if [ "${#ONLY_TOOLS[@]}" -gt 0 ]; then
 	WITH_CONFIG=0
 	WITH_SKILLS=0
 	WITH_ADOC=0
+	WITH_PRIVATE=0
 	for __t in "${ONLY_TOOLS[@]}"; do
 		if [ "$__t" = adoc ]; then
 			WITH_ADOC=1
+		elif is_private_tool "$__t"; then
+			WITH_PRIVATE=1
 		elif [ ! -e "$REPO/bin/$__t" ]; then
 			echo "install: unknown tool '$__t' (not in bin/)" >&2
 			exit 2
@@ -162,6 +208,55 @@ want_lib() { # want_lib <lib dir name>
 	return 1
 }
 
+want_private_repo() { # want_private_repo <repo name> <bins csv>
+	[ "${#ONLY_TOOLS[@]}" -eq 0 ] && return 0
+	local rname="$1" bins="$2" want pair bname
+	for want in "${ONLY_TOOLS[@]}"; do
+		[ "$want" = "$rname" ] && return 0
+		if [ -n "$bins" ]; then
+			IFS=',' read -r -a __bin_pairs <<<"$bins" || true
+			for pair in "${__bin_pairs[@]}"; do
+				bname="${pair%%:*}"
+				[ "$want" = "$bname" ] && return 0
+			done
+		fi
+	done
+	return 1
+}
+
+# Link a single <target> into <dst_dir>/<name>, respecting --force and --dry-run.
+link_one() { # link_one <target> <destination dir> <name>
+	local target="$1" dst="$2" name="$3"
+	local link="$dst/$name"
+	[ -d "$dst" ] || run mkdir -p "$dst"
+
+	if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+		say "  ok       $name (already linked)"
+		linked=$((linked + 1))
+		return 0
+	fi
+
+	# anything real on the target name is the user's own copy — do not eat it
+	if [ -e "$link" ] && [ ! -L "$link" ]; then
+		if [ "$FORCE" != 1 ]; then
+			say "  skip     $name — $link exists and is not a link; re-run with --force"
+			skipped=$((skipped + 1))
+			return 0
+		fi
+		if [ -e "$link.bak" ]; then
+			say "  skip     $name — $link.bak is in the way; move it away first"
+			skipped=$((skipped + 1))
+			return 0
+		fi
+		run mv "$link" "$link.bak"
+		note "  saved    $name (kept the old one as $link.bak)"
+	fi
+
+	run ln -sfn "$target" "$link"
+	note "  linked   $name"
+	linked=$((linked + 1))
+}
+
 # One link per entry of <source>, named after it. Directories are linked whole:
 # ~/.config/helix becomes a link to config/helix, so new files inside it land in
 # this checkout rather than beside it.
@@ -175,33 +270,7 @@ link_tree() { # link_tree <source dir> <destination dir> <what left behind means
 		if [ "$src" = "$REPO/bin" ] && ! want_bin "$name"; then
 			continue
 		fi
-		link="$dst/$name"
-
-		if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
-			say "  ok       $name (already linked)"
-			linked=$((linked + 1))
-			continue
-		fi
-
-		# anything real on the target name is the user's own copy — do not eat it
-		if [ -e "$link" ] && [ ! -L "$link" ]; then
-			if [ "$FORCE" != 1 ]; then
-				say "  skip     $name — $link exists and is not a link; re-run with --force"
-				skipped=$((skipped + 1))
-				continue
-			fi
-			if [ -e "$link.bak" ]; then
-				say "  skip     $name — $link.bak is in the way; move it away first"
-				skipped=$((skipped + 1))
-				continue
-			fi
-			run mv "$link" "$link.bak"
-			note "  saved    $name (kept the old one as $link.bak)"
-		fi
-
-		run ln -sfn "$target" "$link"
-		note "  linked   $name"
-		linked=$((linked + 1))
+		link_one "$target" "$dst" "$name"
 	done
 
 	# an entry that left the checkout leaves a dangling link behind — sweep those
@@ -212,6 +281,156 @@ link_tree() { # link_tree <source dir> <destination dir> <what left behind means
 		note "  pruned   $(basename "$link") ($gone)"
 		pruned=$((pruned + 1))
 	done <<<"$(ours "$dst")"
+}
+
+# Non-interactive git wrapper: never hangs on username/password/passphrase prompts.
+git_ni() {
+	GIT_TERMINAL_PROMPT=0 \
+		GCM_INTERACTIVE=never \
+		GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10}" \
+		git -c credential.interactive=never "$@" </dev/null
+}
+
+# Locate an existing sibling checkout (e.g. ~/Source/repos/avito next to toolbox)
+# unless --repos-dir / TOOLBOX_REPOS_DIR was set explicitly; otherwise use PRIVATE_REPOS_DIR.
+private_repo_dir() { # private_repo_dir <name>
+	local name="$1" sibling
+	sibling="$(dirname "$REPO")/$name"
+	if [ -z "$PRIVATE_REPOS_DIR_EXPLICIT" ] && [ -d "$sibling/.git" ]; then
+		printf '%s\n' "$sibling"
+	else
+		printf '%s\n' "$PRIVATE_REPOS_DIR/$name"
+	fi
+}
+
+# Clone a private GitHub repo non-interactively via git, falling back to gh CLI
+# when gh is authenticated. Returns non-zero cleanly on auth/404/network failure.
+clone_private_repo() { # clone_private_repo <url> <dest>
+	local url="$1" dest="$2" slug=""
+	if git_ni clone --quiet "$url" "$dest" >/dev/null 2>&1; then
+		return 0
+	fi
+	rm -rf "$dest"
+	case "$url" in
+	https://github.com/*/*)
+		slug="${url#https://github.com/}"
+		slug="${slug%.git}"
+		;;
+	git@github.com:*/*)
+		slug="${url#git@github.com:}"
+		slug="${slug%.git}"
+		;;
+	esac
+	if [ -n "$slug" ] && command -v gh >/dev/null 2>&1 && gh auth status </dev/null >/dev/null 2>&1; then
+		if GIT_TERMINAL_PROMPT=0 gh repo clone "$slug" "$dest" -- --quiet </dev/null >/dev/null 2>&1; then
+			return 0
+		fi
+		rm -rf "$dest"
+	fi
+	return 1
+}
+
+install_private_repo() { # install_private_repo <name> <url> <bins csv> <skills csv>
+	local name="$1" url="$2" bins="$3" skills="$4" dir pair bname relpath sname
+	want_private_repo "$name" "$bins" || return 0
+	dir="$(private_repo_dir "$name")"
+
+	if [ -d "$dir/.git" ]; then
+		say "private repo $name ($dir)"
+		if [ "$DRY_RUN" = 1 ]; then
+			say "  would: sync $dir (git pull --ff-only)"
+		elif command -v git >/dev/null 2>&1 && git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+			if [ -z "$(git -C "$dir" status --porcelain 2>/dev/null || true)" ]; then
+				git_ni -C "$dir" pull --ff-only --quiet >/dev/null 2>&1 ||
+					say "  note     $name — не удалось обновить, использую локальную копию"
+			else
+				say "  ok       $name (local checkout has uncommitted changes, skipping pull)"
+			fi
+		fi
+	else
+		if [ "$DRY_RUN" = 1 ]; then
+			say "private repo $name ($url)"
+			say "  would: clone $url into $dir (non-interactive; skip if no access)"
+			return 0
+		fi
+		if ! command -v git >/dev/null 2>&1; then
+			say "  skip     $name — пропущен приватный репо $name (git не установлен)"
+			skipped=$((skipped + 1))
+			return 0
+		fi
+		mkdir -p "$(dirname "$dir")"
+		if ! clone_private_repo "$url" "$dir"; then
+			rm -rf "$dir"
+			say "  skip     $name — пропущен приватный репо $name (нет доступа)"
+			skipped=$((skipped + 1))
+			return 0
+		fi
+		say "cloned private repo $name into $dir"
+	fi
+
+	# Dependencies (Bun)
+	if [ -f "$dir/package.json" ]; then
+		if command -v bun >/dev/null 2>&1; then
+			if [ "$DRY_RUN" = 1 ]; then
+				say "  would: bun install --cwd $dir"
+			else
+				(cd "$dir" && bun install --silent) ||
+					say "  warn     bun install failed for $name"
+			fi
+		else
+			say "  warn     bun is missing — $name will not run"
+		fi
+	fi
+
+	# Optional native Rust bridge (e.g. avito/native/Cargo.toml)
+	if [ -f "$dir/native/Cargo.toml" ] &&
+		[ ! -e "$dir/native/target/release/libwreq_bridge.dylib" ] &&
+		[ ! -e "$dir/native/target/release/libwreq_bridge.so" ]; then
+		if command -v cargo >/dev/null 2>&1; then
+			if [ "$DRY_RUN" = 1 ]; then
+				say "  would: cargo build --release --manifest-path $dir/native/Cargo.toml"
+			else
+				say "building $name native bridge with cargo"
+				(cd "$dir/native" && cargo build --release --quiet) ||
+					say "  warn     native build failed for $name — run cargo build --release in $dir/native"
+			fi
+		else
+			say "  warn     cargo is missing — $name native bridge not built"
+		fi
+	fi
+
+	# Binaries
+	if [ -n "$bins" ]; then
+		IFS=',' read -r -a __bin_pairs <<<"$bins"
+		for pair in "${__bin_pairs[@]}"; do
+			[ -n "$pair" ] || continue
+			bname="${pair%%:*}"
+			relpath="${pair#*:}"
+			if [ ! -e "$dir/$relpath" ]; then
+				say "  warn     $name: missing binary target $relpath"
+				continue
+			fi
+			[ -x "$dir/$relpath" ] || run chmod +x "$dir/$relpath"
+			link_one "$dir/$relpath" "$BIN" "$bname"
+		done
+		unset __bin_pairs
+	fi
+
+	# Skills
+	if [ "$WITH_SKILLS" = 1 ] && [ -n "$skills" ]; then
+		IFS=',' read -r -a __skill_pairs <<<"$skills"
+		for pair in "${__skill_pairs[@]}"; do
+			[ -n "$pair" ] || continue
+			sname="${pair%%:*}"
+			relpath="${pair#*:}"
+			if [ ! -d "$dir/$relpath" ]; then
+				say "  warn     $name: missing skill dir $relpath"
+				continue
+			fi
+			link_one "$dir/$relpath" "$SKILLS_DIR" "$sname"
+		done
+		unset __skill_pairs
+	fi
 }
 
 # ------------------------------------------------------------------ uninstall
@@ -299,6 +518,14 @@ if [ "$WITH_ADOC" = 1 ] && [ "$WITH_SKILLS" = 1 ] && [ ! -e "$SKILLS_DIR/adoc" ]
 		say "  warn     the adoc skill did not install — is gh logged in? (gh auth status)"
 fi
 
+if [ "$WITH_PRIVATE" = 1 ] && [ "${#PRIVATE_REPOS[@]}" -gt 0 ]; then
+	for __entry in "${PRIVATE_REPOS[@]}"; do
+		IFS='|' read -r __rname __rurl __rbins __rskills <<<"$__entry"
+		install_private_repo "$__rname" "$__rurl" "$__rbins" "$__rskills"
+	done
+	unset __entry __rname __rurl __rbins __rskills
+fi
+
 # ------------------------------------------------------------------- checkups
 
 if [ "${#ONLY_TOOLS[@]}" -eq 0 ]; then
@@ -310,7 +537,7 @@ if [ "${#ONLY_TOOLS[@]}" -eq 0 ]; then
 			say "  missing  $1 — $2"
 		fi
 	}
-	check bun "glab-mrs, adoc, mcz, claude-guard"
+	check bun "glab-mrs, adoc, avito, mcz, claude-guard"
 	check glab "glab-mrs"
 	check magick "mcz"
 	check ffmpeg "mcz"

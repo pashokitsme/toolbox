@@ -16,6 +16,8 @@ installed tool, config or skill changes with it.
 ./install.sh --no-config        # tools only, leave ~/.config alone
 ./install.sh --no-skills        # leave ~/.claude/skills alone
 ./install.sh --no-adoc          # skip adoc and its agent skill
+./install.sh --no-private       # skip private external repos (e.g. avito)
+./install.sh --repos-dir DIR    # clone private repos under DIR (default ~/.local/share/toolbox/repos)
 ```
 
 ## Tools
@@ -23,6 +25,7 @@ installed tool, config or skill changes with it.
 - **`glab-mrs`** — Full-screen browser for GitLab merge requests and their pipelines: filter and read merge requests, watch job statuses, tail job logs, retry or cancel jobs and pipelines. Give it a link or a number to open that one merge request, `-y` to copy its link and be done.
 - **`glmr`** — `glab-mrs` under a shorter name — the same tool, for `glmr 3614`.
 - **`adoc`** — Car parts off autodoc.ru without a browser: search by part number or name, product card with rating and reviews, seller prices and delivery times, and your own basket, favorites and orders. Not linked from here — [its own tool](https://github.com/pashokitsme/adoc), which `install.sh` installs with `bun install -g`.
+- **`avito`** (and **`adoc-avito`**) — Standalone CLI for searching Avito (cars, rentals, auto parts across Russia, goods, detail cards & photos, saved filters) plus a Contract v1 provider (`adoc-avito`) discovered automatically by `adoc`. Lives in its own private repo ([`pashokitsme/avito`](https://github.com/pashokitsme/avito)): `install.sh` clones/updates it non-interactively and links `avito`, `adoc-avito` and `skills/avito` when you have access, and skips it cleanly with exit 0 when private access is absent.
 - **`ccp`** — Claude Code account profiles: several logins on this machine that share everything else — sessions, settings, skills, plugins — so moving between accounts is `ccp use <name>` instead of logging out and back in. Switches the command line and the Claude Desktop app together (the app restarts). Needs `eval "$(ccp --shell-init)"` in `~/.zshrc`, a one-time `ccp migrate <name>` with Claude quit, and one login per profile in each.
 - **`claude-guard`** — Privacy and telemetry firewall for Claude Desktop and Claude Code CLI: routes both through a local filter proxy (`127.0.0.1:8899`, managed as a `launchd` agent, plus `eval "$(cguard --shell-init)"` in `~/.zshrc` for terminal `claude`) that drops Datadog logs/RUM, `event_logging/v2/batch` (`tengu_*`), Sentry, Intercom, Segment and Stripe fingerprinting while letting chat, auth, auto-updates and Remote Control through. Shows live blocked/allowed counters (`status`), top blocked event names (`events`), and request logs (`log`), and turns the proxy on or off (`on` / `off`).
 - **`cguard`** — `claude-guard` under a shorter name — the same tool, for `cguard status` or `cguard off`.

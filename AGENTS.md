@@ -87,6 +87,18 @@ own repository. Note that re-running `bun install -g` does not pick up a new
 commit — it keeps the cached git ref even with `--force`; updating is
 `bun remove -g adoc` followed by a fresh install.
 
+Private external repos (`PRIVATE_REPOS` in `install.sh`, currently
+[`pashokitsme/avito`](https://github.com/pashokitsme/avito)) also live in their
+own repositories. `install.sh` reuses a sibling checkout (`../<name>`) if
+present or clones into `$TOOLBOX_REPOS_DIR` (default
+`~/.local/share/toolbox/repos`, overridable with `--repos-dir`) using strictly
+non-interactive git (`GIT_TERMINAL_PROMPT=0`, `BatchMode=yes`, `</dev/null`),
+then installs dependencies, builds an optional `native/Cargo.toml`, and links
+binaries (`avito`, `adoc-avito`) and skills (`skills/avito`). When private
+access is missing (401/403/404, unauthenticated machine), the repo is skipped
+cleanly with a friendly notice and exit 0; `--no-private` skips all private
+repos explicitly.
+
 `bin/git-ai-commit` has a byte-identical twin in the `gramax-team` workspace as
 `git-ai-commit.sh`, which predates this repo. Change it here.
 
