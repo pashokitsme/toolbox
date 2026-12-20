@@ -132,6 +132,14 @@ function requireColabUrl(cfg: ResolvedConfig): string {
     );
     process.exit(1);
   }
+  const peer = getTailscalePeer(cfg.colabUrl);
+  if (peer && !peer.online) {
+    const seen = formatLastSeen(peer.lastSeen);
+    console.error(
+      `${C.yellow}${peer.hostName} is offline in Tailscale${seen ? ` (last seen ${seen})` : ""}.${C.reset}`,
+    );
+    process.exit(1);
+  }
   return cfg.colabUrl;
 }
 
