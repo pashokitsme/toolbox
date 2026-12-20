@@ -13,8 +13,127 @@ autoload -Uz compinit && compinit
 zstyle ':completion::complete:*' use-cache 1
 export ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=#757575'
 
-bindkey "^[[1;3D" backward-word   # cmd+← / alt+←
-bindkey "^[[1;3C" forward-word    # cmd+→ / alt+→
+# macOS-style word navigation, deletion & Shift-selection in ZLE
+WORDCHARS='*?_[]~=&;!#$%^(){}<>'
+
+bindkey "^[[1;3D" backward-word       # Option+←
+bindkey "^[[1;3C" forward-word        # Option+→
+bindkey "^[b"     backward-word       # Option+← (Ghostty esc:b)
+bindkey "^[f"     forward-word        # Option+→ (Ghostty esc:f)
+bindkey "^A"      beginning-of-line   # Cmd+←
+bindkey "^E"      end-of-line         # Cmd+→
+bindkey "^[[H"    beginning-of-line   # Home
+bindkey "^[[F"    end-of-line         # End
+bindkey "^[^?"    backward-kill-word  # Option+Backspace
+bindkey "^[d"     kill-word           # Option+Delete
+bindkey "^U"      backward-kill-line  # Cmd+Backspace (to start of line, not whole line)
+bindkey "^K"      kill-line           # Cmd+Delete (to end of line)
+
+# Highlight selected text cleanly
+zle_highlight+=(region:standout)
+
+function _zle_copy_to_clipboard() {
+	local text="$1"
+	if (( $+commands[pbcopy] )); then
+		printf '%s' "$text" | pbcopy
+	elif (( $+commands[wl-copy] )); then
+		printf '%s' "$text" | wl-copy
+	elif (( $+commands[xclip] )); then
+		printf '%s' "$text" | xclip -selection clipboard
+	fi
+}
+
+function _zle_shift_select() {
+	if (( ! REGION_ACTIVE )); then
+		zle set-mark-command
+	fi
+	zle "${WIDGET#shift-}"
+}
+
+function _zle_deselect_move() {
+	(( REGION_ACTIVE )) && REGION_ACTIVE=0
+	zle "${WIDGET#deselect-}"
+}
+
+function _zle_kill_region_or_widget() {
+	if (( REGION_ACTIVE )); then
+		zle kill-region
+	else
+		zle "${WIDGET#region-}"
+	fi
+}
+
+function _zle_self_insert_replace() {
+	(( REGION_ACTIVE )) && zle kill-region
+	zle .self-insert
+}
+
+function _zle_copy_region() {
+	if (( REGION_ACTIVE )); then
+		local start=$(( MARK < CURSOR ? MARK : CURSOR ))
+		local len=$(( MARK < CURSOR ? CURSOR - MARK : MARK - CURSOR ))
+		_zle_copy_to_clipboard "${BUFFER:$start:$len}"
+		REGION_ACTIVE=0
+	fi
+}
+
+function _zle_cut_region() {
+	if (( REGION_ACTIVE )); then
+		local start=$(( MARK < CURSOR ? MARK : CURSOR ))
+		local len=$(( MARK < CURSOR ? CURSOR - MARK : MARK - CURSOR ))
+		_zle_copy_to_clipboard "${BUFFER:$start:$len}"
+		zle kill-region
+	fi
+}
+
+zle -N shift-backward-char    _zle_shift_select
+zle -N shift-forward-char     _zle_shift_select
+zle -N shift-backward-word    _zle_shift_select
+zle -N shift-forward-word     _zle_shift_select
+zle -N shift-beginning-of-line _zle_shift_select
+zle -N shift-end-of-line      _zle_shift_select
+
+zle -N deselect-backward-char     _zle_deselect_move
+zle -N deselect-forward-char      _zle_deselect_move
+zle -N deselect-backward-word     _zle_deselect_move
+zle -N deselect-forward-word      _zle_deselect_move
+zle -N deselect-beginning-of-line _zle_deselect_move
+zle -N deselect-end-of-line       _zle_deselect_move
+
+zle -N region-backward-delete-char _zle_kill_region_or_widget
+zle -N region-delete-char          _zle_kill_region_or_widget
+zle -N self-insert                 _zle_self_insert_replace
+zle -N zle-cut-region              _zle_cut_region
+zle -N zle-copy-region             _zle_copy_region
+
+# Shift selection bindings
+bindkey "^[[1;2D" shift-backward-char     # Shift+←
+bindkey "^[[1;2C" shift-forward-char      # Shift+→
+bindkey "^[[1;4D" shift-backward-word     # Option+Shift+←
+bindkey "^[[1;4C" shift-forward-word      # Option+Shift+→
+bindkey "^[[1;2H" shift-beginning-of-line # Cmd+Shift+←
+bindkey "^[[1;2F" shift-end-of-line       # Cmd+Shift+→
+
+# Clear selection on normal movement
+bindkey "^[[D"    deselect-backward-char
+bindkey "^[OD"    deselect-backward-char
+bindkey "^[[C"    deselect-forward-char
+bindkey "^[OC"    deselect-forward-char
+bindkey "^[[1;3D" deselect-backward-word
+bindkey "^[[1;3C" deselect-forward-word
+bindkey "^[b"     deselect-backward-word
+bindkey "^[f"     deselect-forward-word
+bindkey "^A"      deselect-beginning-of-line
+bindkey "^E"      deselect-end-of-line
+bindkey "^[[H"    deselect-beginning-of-line
+bindkey "^[[F"    deselect-end-of-line
+
+# Delete / Cut / Copy active selection
+bindkey "^?"      region-backward-delete-char # Backspace
+bindkey "^H"      region-backward-delete-char
+bindkey "^[[3~"   region-delete-char          # Delete (Fn+Backspace)
+bindkey "^[[900~" zle-cut-region              # Cmd+X
+bindkey "^[[901~" zle-copy-region             # Cmd+Shift+C
 
 path=("$HOME/.local/bin" "$HOME/.bun/bin" $path)
 typeset -U path
@@ -48,6 +167,28 @@ if (( $+commands[zoxide] )); then
 	alias cd="z"
 fi
 [ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
+# Preserve zsh-autosuggestions accept / partial-accept behavior with our deselect wrappers
+ZSH_AUTOSUGGEST_ACCEPT_WIDGETS=(
+	forward-char
+	end-of-line
+	vi-forward-char
+	vi-end-of-line
+	vi-add-eol
+	deselect-forward-char
+	deselect-end-of-line
+)
+ZSH_AUTOSUGGEST_PARTIAL_ACCEPT_WIDGETS=(
+	forward-word
+	emacs-forward-word
+	vi-forward-word
+	vi-forward-word-end
+	vi-forward-blank-word
+	vi-forward-blank-word-end
+	vi-find-next-char
+	vi-find-next-char-skip
+	deselect-forward-word
+)
+
 [ -r "$__zsh_plugins/zsh-autosuggestions/zsh-autosuggestions.zsh" ] &&
 	source "$__zsh_plugins/zsh-autosuggestions/zsh-autosuggestions.zsh"
 unset __zsh_plugins

@@ -1,4 +1,5 @@
 background-opacity = 0.92
+background-opacity-cells = true
 background-blur-radius = 20
 macos-titlebar-style = tabs
 macos-icon = xray
@@ -15,3 +16,25 @@ adjust-overline-thickness = 50%
 font-family = menlo
 font-family = JetBrainsMono Nerd Font
 desktop-notifications = true
+
+# macOS text navigation & deletion
+keybind = alt+arrow_left=esc:b
+keybind = alt+arrow_right=esc:f
+keybind = super+arrow_left=text:\x01
+keybind = super+arrow_right=text:\x05
+keybind = alt+backspace=text:\x1b\x7f
+keybind = alt+delete=text:\x1bd
+keybind = super+backspace=text:\x15
+keybind = super+delete=text:\x0b
+
+# macOS text selection (char, word, line — handled by zsh shift-select & TUIs)
+keybind = shift+arrow_left=text:\x1b[1;2D
+keybind = shift+arrow_right=text:\x1b[1;2C
+keybind = alt+shift+arrow_left=text:\x1b[1;4D
+keybind = alt+shift+arrow_right=text:\x1b[1;4C
+keybind = super+shift+arrow_left=text:\x1b[1;2H
+keybind = super+shift+arrow_right=text:\x1b[1;2F
+
+# Cut / copy active ZLE selection to system clipboard
+keybind = super+x=text:\x1b[900~
+keybind = super+shift+c=text:\x1b[901~
