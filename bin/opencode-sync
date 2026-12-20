@@ -1319,6 +1319,13 @@ async function cmdPush(opts: Options): Promise<void> {
     }
     writeFileSync(join(stagingDir, MANIFEST_FILE), manifestJson, { mode: 0o644 });
 
+    // Also publish standalone runner at <url>/sync.ts so any machine in the LAN/Tailscale
+    // can run `curl -fsSL https://files.home/opencode/sync.ts | bun run -` without cloning toolbox.
+    const selfPath = Bun.main;
+    if (selfPath && selfPath !== "-" && existsSync(selfPath)) {
+      writeFileSync(join(stagingDir, "sync.ts"), readFileSync(selfPath), { mode: 0o644 });
+    }
+
     // Create gzipped tar archive in memory (COPYFILE_DISABLE=1 suppresses macOS ._* files)
     const tarProc = Bun.spawn([tarBin, "-czf", "-", "-C", stagingDir, "."], {
       env: { ...process.env, COPYFILE_DISABLE: "1" },
