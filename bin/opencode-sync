@@ -1,0 +1,1561 @@
+#!/usr/bin/env bun
+/**
+ * opencode-sync — cross-platform OpenCode configuration sync CLI.
+ *
+ * Syncs portable OpenCode config (AGENTS.md, PERSONA.md, REMINDER.md,
+ * package.json, plugins/*, themes/*, opencode.base.json) via a static HTTPS
+ * bundle (default: https://files.home/opencode) and renders a machine-specific
+ * opencode.json on each host (macOS, Linux, Windows).
+ *
+ * Zero external npm dependencies (Bun + Node built-ins only).
+ */
+
+import { createHash, randomBytes } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, platform, tmpdir } from "node:os";
+import { basename, dirname, join, posix, resolve } from "node:path";
+
+// ---------------------------------------------------------------------------
+// Constants & Types
+// ---------------------------------------------------------------------------
+
+const DEFAULT_URL = "https://files.home/opencode";
+const DEFAULT_SSH = "guest@100.116.234.57";
+const DEFAULT_REMOTE_DIR = "/home/guest/apps/proxy/files/opencode";
+const COLAB_TAILSCALE_BASE_URL = "http://100.84.108.28:18431/v1";
+
+const SYNC_TOP_FILES = new Set([
+  "AGENTS.md",
+  "PERSONA.md",
+  "REMINDER.md",
+  "package.json",
+]);
+
+const SYNC_DIRS = ["plugins", "themes"] as const;
+
+const BASE_CONFIG_FILE = "opencode.base.json";
+const RENDERED_CONFIG_FILE = "opencode.json";
+const LOCAL_OVERRIDE_FILE = "opencode.local.json";
+const SYNC_STATE_FILE = ".sync-state.json";
+const MANIFEST_FILE = "manifest.json";
+
+const FORBIDDEN_TOP_NAMES = new Set([
+  "cli.json",
+  "service.json",
+  "node_modules",
+  "package-lock.json",
+  "bun.lock",
+  "bun.lockb",
+  ".gitignore",
+  LOCAL_OVERRIDE_FILE,
+  SYNC_STATE_FILE,
+  RENDERED_CONFIG_FILE,
+]);
+
+const JUNK_BASENAMES = new Set([".DS_Store", "Thumbs.db", "desktop.ini"]);
+
+const IS_WIN = platform() === "win32";
+const IS_MAC = platform() === "darwin";
+const IS_LINUX = platform() === "linux";
+
+interface ManifestEntry {
+  sha256: string;
+  size: number;
+}
+
+interface Manifest {
+  version: 1;
+  updated_at: string;
+  files: Record<string, ManifestEntry>;
+}
+
+interface SyncState {
+  version: 1;
+  url: string;
+  last_sync: string;
+  manifest_sha256: string;
+  managed_files: string[];
+}
+
+interface Options {
+  command: "pull" | "push" | "status" | "render" | "help";
+  url: string;
+  dir: string;
+  ssh: string;
+  sshKey: string | null;
+  remoteDir: string;
+  dryRun: boolean;
+  force: boolean;
+}
+
+interface ReaDetection {
+  found: boolean;
+  binary: string | null;
+  ghidraDir: string | null;
+  javaHome: string | null;
+}
+
+interface RenderResult {
+  config: Record<string, unknown>;
+  json: string;
+  rea: ReaDetection;
+  hasLocalOverrides: boolean;
+  resolvedInstructions: string[];
+  skippedInstructions: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Path & Safety Helpers
+// ---------------------------------------------------------------------------
+
+function expandTildePath(p: string): string {
+  if (p === "~") return homedir();
+  if (p.startsWith("~/") || p.startsWith("~\\")) {
+    const rest = p.slice(2).split(/[\\/]+/).filter(Boolean);
+    return join(homedir(), ...rest);
+  }
+  return p;
+}
+
+function isForbiddenRelPath(relPath: string): boolean {
+  if (!relPath || relPath.includes("\0")) return true;
+  if (relPath.startsWith("/") || relPath.startsWith("\\")) return true;
+  if (/^[a-zA-Z]:/.test(relPath)) return true;
+
+  const segments = relPath.split("/");
+  if (segments.some((s) => s === "" || s === "." || s === "..")) return true;
+
+  const top = segments[0]!;
+  if (FORBIDDEN_TOP_NAMES.has(top)) return true;
+  if (top.startsWith(".backup-")) return true;
+
+  const base = segments[segments.length - 1]!;
+  if (JUNK_BASENAMES.has(base) || base.startsWith("._")) return true;
+
+  return false;
+}
+
+function isAllowedSyncPath(relPath: string): boolean {
+  if (isForbiddenRelPath(relPath)) return false;
+  if (relPath === BASE_CONFIG_FILE) return true;
+  if (SYNC_TOP_FILES.has(relPath)) return true;
+  for (const dir of SYNC_DIRS) {
+    if (relPath.startsWith(`${dir}/`)) return true;
+  }
+  return false;
+}
+
+function relPathToNative(configDir: string, relPath: string): string {
+  if (!isAllowedSyncPath(relPath)) {
+    throw new Error(`Refusing unsafe or unmanaged path: ${relPath}`);
+  }
+  return join(configDir, ...relPath.split("/"));
+}
+
+function sha256Bytes(data: Uint8Array | Buffer | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function readFileSha256(filePath: string): string | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    return sha256Bytes(readFileSync(filePath));
+  } catch {
+    return null;
+  }
+}
+
+function writeFileAtomic(filePath: string, data: Uint8Array | string): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpName = `.${basename(filePath)}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  const tmpPath = join(dir, tmpName);
+  try {
+    writeFileSync(tmpPath, data);
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+// ---------------------------------------------------------------------------
+// CLI Argument Parsing & Help
+// ---------------------------------------------------------------------------
+
+function printHelp(): void {
+  const defaultDir = join(homedir(), ".config", "opencode");
+  console.log(`opencode-sync — cross-platform OpenCode configuration sync CLI
+
+Usage:
+  opencode-sync [command] [options]
+  bun path\\to\\opencode-sync [command] [options]   (Windows)
+
+Commands:
+  pull     Download updated bundle and render opencode.json (default)
+  push     Build portable opencode.base.json + manifest and publish via SSH
+  status   Compare remote manifest & rendered config against local directory
+  render   Re-render opencode.json locally from opencode.base.json (offline)
+  help     Show this help message
+
+Options:
+  --url <url>          Bundle base URL (env: OPENCODE_SYNC_URL)
+                       Default: ${DEFAULT_URL}
+  --dir <path>         Local OpenCode config directory (env: OPENCODE_CONFIG_DIR)
+                       Default: ${defaultDir}
+  --ssh <user@host>    SSH target for push (env: OPENCODE_SYNC_SSH)
+                       Default: ${DEFAULT_SSH}
+  --ssh-key <path>     SSH private key path (env: OPENCODE_SYNC_SSH_KEY)
+                       Default: ~/.ssh/firebat (when present)
+  --remote-dir <path>  Remote bundle directory on SSH host (env: OPENCODE_SYNC_REMOTE_DIR)
+                       Default: ${DEFAULT_REMOTE_DIR}
+  --dry-run            Preview changes without modifying local or remote files
+  --force              Overwrite local files even when sha256 already matches
+  -h, --help           Show this help message
+
+Synced Files:
+  AGENTS.md, PERSONA.md, REMINDER.md, package.json, plugins/*, themes/*,
+  and opencode.base.json (used to render opencode.json per machine).
+
+Never Touched / Machine-Local:
+  cli.json, service.json, opencode.local.json, .sync-state.json,
+  node_modules/, package-lock.json, bun.lock, .gitignore, .backup-*
+
+Local Overrides:
+  Create opencode.local.json in your OpenCode config directory to customize
+  settings per machine. Objects merge recursively, arrays replace, and null
+  deletes a key (e.g. {"mcp":{"servers":{"rea":null}}} disables rea).
+
+Examples:
+  opencode-sync                                  # pull into ~/.config/opencode
+  opencode-sync status                           # check drift without writing
+  opencode-sync pull --dry-run                   # preview pull changes
+  opencode-sync push                             # publish local config to firebat
+  opencode-sync render                           # re-render after editing opencode.local.json
+  bun C:\\tools\\opencode-sync pull                # pull on Windows
+`);
+}
+
+function parseArgs(argv: string[]): Options {
+  const defaultKeyPath = join(homedir(), ".ssh", "firebat");
+  const envKey = process.env.OPENCODE_SYNC_SSH_KEY?.trim();
+
+  const opts: Options = {
+    command: "pull",
+    url: (process.env.OPENCODE_SYNC_URL?.trim() || DEFAULT_URL).replace(/\/+$/, ""),
+    dir: resolve(
+      expandTildePath(
+        process.env.OPENCODE_CONFIG_DIR?.trim() || join(homedir(), ".config", "opencode"),
+      ),
+    ),
+    ssh: process.env.OPENCODE_SYNC_SSH?.trim() || DEFAULT_SSH,
+    sshKey: envKey
+      ? expandTildePath(envKey)
+      : existsSync(defaultKeyPath)
+        ? defaultKeyPath
+        : null,
+    remoteDir: (process.env.OPENCODE_SYNC_REMOTE_DIR?.trim() || DEFAULT_REMOTE_DIR).replace(
+      /\/+$/,
+      "",
+    ),
+    dryRun: false,
+    force: false,
+  };
+
+  let commandSet = false;
+  const validCommands = new Set(["pull", "push", "status", "render", "help"]);
+
+  const takeValue = (flag: string, inlineVal: string | undefined, idx: number): [string, number] => {
+    if (inlineVal !== undefined) return [inlineVal, idx];
+    const next = argv[idx + 1];
+    if (next === undefined || next.startsWith("-")) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return [next, idx + 1];
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const raw = argv[i]!;
+    if (raw === "-h" || raw === "--help") {
+      opts.command = "help";
+      return opts;
+    }
+
+    if (raw.startsWith("--")) {
+      const eq = raw.indexOf("=");
+      const flag = eq >= 0 ? raw.slice(0, eq) : raw;
+      const inlineVal = eq >= 0 ? raw.slice(eq + 1) : undefined;
+
+      switch (flag) {
+        case "--url": {
+          const [val, nextI] = takeValue(flag, inlineVal, i);
+          opts.url = val.replace(/\/+$/, "");
+          i = nextI;
+          break;
+        }
+        case "--dir": {
+          const [val, nextI] = takeValue(flag, inlineVal, i);
+          opts.dir = resolve(expandTildePath(val));
+          i = nextI;
+          break;
+        }
+        case "--ssh": {
+          const [val, nextI] = takeValue(flag, inlineVal, i);
+          opts.ssh = val;
+          i = nextI;
+          break;
+        }
+        case "--ssh-key": {
+          const [val, nextI] = takeValue(flag, inlineVal, i);
+          opts.sshKey = val ? expandTildePath(val) : null;
+          i = nextI;
+          break;
+        }
+        case "--remote-dir": {
+          const [val, nextI] = takeValue(flag, inlineVal, i);
+          opts.remoteDir = val.replace(/\/+$/, "");
+          i = nextI;
+          break;
+        }
+        case "--dry-run":
+          opts.dryRun = true;
+          break;
+        case "--force":
+          opts.force = true;
+          break;
+        default:
+          throw new Error(`Unknown option: ${flag} (run with --help)`);
+      }
+      continue;
+    }
+
+    if (raw.startsWith("-")) {
+      throw new Error(`Unknown option: ${raw} (run with --help)`);
+    }
+
+    if (!commandSet && validCommands.has(raw)) {
+      opts.command = raw as Options["command"];
+      commandSet = true;
+      continue;
+    }
+
+    throw new Error(`Unexpected argument: ${raw} (run with --help)`);
+  }
+
+  return opts;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Client (curl first for OS CA trust, fetch fallback)
+// ---------------------------------------------------------------------------
+
+function findCurl(): string | null {
+  if (IS_WIN) {
+    return Bun.which("curl.exe") ?? Bun.which("curl") ?? null;
+  }
+  return Bun.which("curl") ?? null;
+}
+
+const CURL_BIN = findCurl();
+
+function buildRemoteUrl(baseUrl: string, relPath: string): string {
+  const encoded = relPath
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  return `${baseUrl}/${encoded}`;
+}
+
+async function httpGetBytesOnce(url: string): Promise<Uint8Array> {
+  if (CURL_BIN) {
+    const proc = Bun.spawn(
+      [
+        CURL_BIN,
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "60",
+        url,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+
+    const [stdoutBuf, stderrText, exitCode] = await Promise.all([
+      new Response(proc.stdout).arrayBuffer(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+
+    if (exitCode !== 0) {
+      throw new Error(
+        `curl failed (${exitCode}) for ${url}: ${stderrText.trim() || "unknown error"}`,
+      );
+    }
+    return new Uint8Array(stdoutBuf);
+  }
+
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${url}`);
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+async function httpGetBytes(url: string, attempts = 3): Promise<Uint8Array> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await httpGetBytesOnce(url);
+    } catch (err) {
+      lastErr = err;
+      if (i + 1 < attempts) {
+        await Bun.sleep(300 * (i + 1));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function httpDownloadBatch(
+  baseUrl: string,
+  relPaths: string[],
+): Promise<Map<string, Uint8Array>> {
+  const result = new Map<string, Uint8Array>();
+  if (relPaths.length === 0) return result;
+
+  // When curl is available and multiple files are needed, batch up to 25 URLs per
+  // curl invocation so they reuse a single TLS/HTTP2 connection (fast & avoids
+  // proxy/TLS connection burst failures across macOS, Linux, and Windows).
+  if (CURL_BIN && relPaths.length > 1) {
+    const chunkSize = 25;
+    const dlDir = mkdtempSync(join(tmpdir(), "opencode-sync-dl-"));
+    try {
+      for (let offset = 0; offset < relPaths.length; offset += chunkSize) {
+        const chunk = relPaths.slice(offset, offset + chunkSize);
+        const args = [
+          CURL_BIN,
+          "--fail",
+          "--silent",
+          "--show-error",
+          "--location",
+          "--connect-timeout",
+          "10",
+          "--max-time",
+          "120",
+        ];
+        const fileMap: Array<{ relPath: string; tmpPath: string }> = [];
+        for (let i = 0; i < chunk.length; i++) {
+          const relPath = chunk[i]!;
+          const tmpPath = join(dlDir, `f_${offset + i}.bin`);
+          args.push("-o", tmpPath, buildRemoteUrl(baseUrl, relPath));
+          fileMap.push({ relPath, tmpPath });
+        }
+
+        const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+        const [, stderrText, exitCode] = await Promise.all([
+          new Response(proc.stdout).arrayBuffer(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+
+        if (exitCode === 0) {
+          for (const { relPath, tmpPath } of fileMap) {
+            result.set(relPath, new Uint8Array(readFileSync(tmpPath)));
+          }
+        } else {
+          // Fall back to sequential retried downloads for this chunk
+          for (const relPath of chunk) {
+            const bytes = await httpGetBytes(buildRemoteUrl(baseUrl, relPath));
+            result.set(relPath, bytes);
+          }
+          if (stderrText.trim() && result.size < offset + chunk.length) {
+            throw new Error(`curl batch failed (${exitCode}): ${stderrText.trim()}`);
+          }
+        }
+      }
+      return result;
+    } finally {
+      rmSync(dlDir, { recursive: true, force: true });
+    }
+  }
+
+  for (const relPath of relPaths) {
+    result.set(relPath, await httpGetBytes(buildRemoteUrl(baseUrl, relPath)));
+  }
+  return result;
+}
+
+async function fetchManifest(baseUrl: string): Promise<{ manifest: Manifest; raw: Uint8Array; sha256: string }> {
+  const url = buildRemoteUrl(baseUrl, MANIFEST_FILE);
+  const raw = await httpGetBytes(url);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(raw));
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${url}: ${(err as Error).message}`);
+  }
+
+  if (
+    !isPlainObject(parsed) ||
+    parsed.version !== 1 ||
+    !isPlainObject(parsed.files) ||
+    typeof parsed.updated_at !== "string"
+  ) {
+    throw new Error(`Invalid manifest schema in ${url}`);
+  }
+
+  for (const [relPath, entry] of Object.entries(parsed.files)) {
+    if (!isAllowedSyncPath(relPath)) {
+      throw new Error(`Remote manifest contains disallowed path: ${relPath}`);
+    }
+    if (
+      !isPlainObject(entry) ||
+      typeof entry.sha256 !== "string" ||
+      typeof entry.size !== "number"
+    ) {
+      throw new Error(`Invalid manifest entry for ${relPath}`);
+    }
+  }
+
+  return {
+    manifest: parsed as unknown as Manifest,
+    raw,
+    sha256: sha256Bytes(raw),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// JSON & Deep Merge Utilities
+// ---------------------------------------------------------------------------
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function deepMerge(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...target };
+  for (const [key, val] of Object.entries(source)) {
+    if (val === null) {
+      delete out[key];
+    } else if (isPlainObject(val) && isPlainObject(out[key])) {
+      out[key] = deepMerge(out[key] as Record<string, unknown>, val);
+    } else if (isPlainObject(val)) {
+      out[key] = deepMerge({}, val);
+    } else if (Array.isArray(val)) {
+      out[key] = structuredClone(val);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function insertBeforeKey(
+  obj: Record<string, unknown>,
+  beforeKey: string,
+  newKey: string,
+  newValue: unknown,
+): Record<string, unknown> {
+  if (newKey in obj || !(beforeKey in obj)) {
+    return { ...obj, [newKey]: newValue };
+  }
+  const result: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === beforeKey) {
+      result[newKey] = newValue;
+    }
+    result[k] = v;
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// OS Auto-Detection for REA MCP Server (Ghidra + Java)
+// ---------------------------------------------------------------------------
+
+function versionTuple(name: string): number[] {
+  const matches = name.match(/\d+/g);
+  if (!matches) return [0];
+  return matches.map((n) => Number.parseInt(n, 10));
+}
+
+function compareVersionsDesc(a: string, b: string): number {
+  const va = versionTuple(a);
+  const vb = versionTuple(b);
+  const len = Math.max(va.length, vb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (vb[i] ?? 0) - (va[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
+function detectReaBinary(): string | null {
+  const fromPath = Bun.which("rea");
+  if (fromPath) return fromPath;
+
+  const home = homedir();
+  const candidates = IS_WIN
+    ? [
+        join(home, ".bun", "bin", "rea.exe"),
+        join(home, ".bun", "bin", "rea.cmd"),
+        join(home, ".bun", "bin", "rea"),
+      ]
+    : [join(home, ".bun", "bin", "rea")];
+
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+function detectGhidraDir(): string | null {
+  const envDir = process.env.GHIDRA_INSTALL_DIR?.trim();
+  if (envDir && existsSync(envDir)) return envDir;
+
+  const candidates = IS_WIN
+    ? [join(homedir(), "ghidra"), "C:\\ghidra", "C:\\Program Files\\ghidra"]
+    : [
+        "/opt/homebrew/opt/ghidra/libexec",
+        "/usr/local/opt/ghidra/libexec",
+        "/opt/ghidra",
+        "/usr/share/ghidra",
+      ];
+
+  for (const dir of candidates) {
+    if (existsSync(dir)) return dir;
+  }
+  return null;
+}
+
+function detectJavaHome(): string | null {
+  const envJava = process.env.JAVA_HOME?.trim();
+  if (envJava && existsSync(envJava)) return envJava;
+
+  if (IS_MAC) {
+    const jvmRoot = "/Library/Java/JavaVirtualMachines";
+    if (existsSync(jvmRoot)) {
+      try {
+        const entries = readdirSync(jvmRoot)
+          .filter((name) => existsSync(join(jvmRoot, name, "Contents", "Home")))
+          .sort(compareVersionsDesc);
+        if (entries.length > 0) {
+          return join(jvmRoot, entries[0]!, "Contents", "Home");
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+  } else if (IS_LINUX) {
+    if (existsSync("/usr/lib/jvm/default")) {
+      return "/usr/lib/jvm/default";
+    }
+    const jvmRoot = "/usr/lib/jvm";
+    if (existsSync(jvmRoot)) {
+      try {
+        const entries = readdirSync(jvmRoot)
+          .filter((name) => /^java-.*-openjdk/.test(name))
+          .filter((name) => {
+            try {
+              return statSync(join(jvmRoot, name)).isDirectory();
+            } catch {
+              return false;
+            }
+          })
+          .sort(compareVersionsDesc);
+        if (entries.length > 0) {
+          return join(jvmRoot, entries[0]!);
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+    if (existsSync("/usr/lib/jvm/default-java")) {
+      return "/usr/lib/jvm/default-java";
+    }
+  } else if (IS_WIN) {
+    const roots = [
+      "C:\\Program Files\\Eclipse Adoptium",
+      "C:\\Program Files\\Java",
+      "C:\\Program Files\\Microsoft",
+    ];
+    for (const root of roots) {
+      if (!existsSync(root)) continue;
+      try {
+        const entries = readdirSync(root)
+          .filter((name) => /^jdk/i.test(name))
+          .sort(compareVersionsDesc);
+        if (entries.length > 0) {
+          return join(root, entries[0]!);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return null;
+}
+
+function detectRea(): ReaDetection {
+  const binary = detectReaBinary();
+  if (!binary) {
+    return { found: false, binary: null, ghidraDir: null, javaHome: null };
+  }
+  return {
+    found: true,
+    binary,
+    ghidraDir: detectGhidraDir(),
+    javaHome: detectJavaHome(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Portable Base Config <-> Rendered Config Conversion
+// ---------------------------------------------------------------------------
+
+function normalizeInstructionForPush(entry: string, configDir: string): string {
+  const home = homedir().replace(/[\\/]+$/, "");
+  const cfgDir = configDir.replace(/[\\/]+$/, "");
+
+  const normEntry = entry.replace(/\\/g, "/");
+  const normHome = home.replace(/\\/g, "/");
+  const normCfgDir = cfgDir.replace(/\\/g, "/");
+
+  const cmp = (a: string, b: string) =>
+    IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+  // If custom configDir is outside homedir, still normalize its files to ~/.config/opencode/
+  if (
+    normEntry.length > normCfgDir.length &&
+    cmp(normEntry.slice(0, normCfgDir.length), normCfgDir) &&
+    normEntry[normCfgDir.length] === "/"
+  ) {
+    const rel = normEntry.slice(normCfgDir.length + 1);
+    return `~/.config/opencode/${rel}`;
+  }
+
+  if (
+    normEntry.length > normHome.length &&
+    cmp(normEntry.slice(0, normHome.length), normHome) &&
+    normEntry[normHome.length] === "/"
+  ) {
+    const rel = normEntry.slice(normHome.length + 1);
+    return `~/${rel}`;
+  }
+
+  return entry;
+}
+
+function buildPortableBaseConfig(
+  rawConfig: Record<string, unknown>,
+  configDir: string,
+): Record<string, unknown> {
+  const base = structuredClone(rawConfig);
+
+  // 1. Make instructions portable (~/...)
+  if (Array.isArray(base.instructions)) {
+    base.instructions = base.instructions.map((item) =>
+      typeof item === "string" ? normalizeInstructionForPush(item, configDir) : item,
+    );
+  }
+
+  // 2. Strip machine-specific mcp.servers.rea (auto-detected per OS on pull/render)
+  if (isPlainObject(base.mcp) && isPlainObject(base.mcp.servers)) {
+    if ("rea" in base.mcp.servers) {
+      delete base.mcp.servers.rea;
+    }
+    if (
+      Object.keys(base.mcp.servers).length === 0 &&
+      Object.keys(base.mcp).length === 1
+    ) {
+      delete base.mcp;
+    }
+  }
+
+  // 3. Normalize colab baseURL from loopback to Tailscale daemon URL
+  if (
+    isPlainObject(base.providers) &&
+    isPlainObject(base.providers.colab) &&
+    isPlainObject(base.providers.colab.settings)
+  ) {
+    const curUrl = base.providers.colab.settings.baseURL;
+    if (
+      curUrl === "http://127.0.0.1:18431/v1" ||
+      curUrl === "http://localhost:18431/v1"
+    ) {
+      base.providers.colab.settings.baseURL = COLAB_TAILSCALE_BASE_URL;
+    }
+  }
+
+  return base;
+}
+
+function resolveInstructionForRender(
+  entry: string,
+  configDir: string,
+): { resolved: string; include: boolean } {
+  let resolvedPath = entry;
+  const norm = entry.replace(/\\/g, "/");
+
+  if (norm.startsWith("~/.config/opencode/")) {
+    const rel = norm.slice("~/.config/opencode/".length);
+    resolvedPath = join(configDir, ...rel.split("/").filter(Boolean));
+  } else if (norm.startsWith("~/")) {
+    const rel = norm.slice(2);
+    resolvedPath = join(homedir(), ...rel.split("/").filter(Boolean));
+  }
+
+  const base = basename(resolvedPath);
+  // Always keep PERSONA.md and AGENTS.md (they are synced by opencode-sync)
+  if (base === "PERSONA.md" || base === "AGENTS.md") {
+    return { resolved: resolvedPath, include: true };
+  }
+
+  // Include ~/.gemini/GEMINI.md (or other external instructions) only if present on this host
+  if (norm === "~/.gemini/GEMINI.md" || base === "GEMINI.md") {
+    return { resolved: resolvedPath, include: existsSync(resolvedPath) };
+  }
+
+  return { resolved: resolvedPath, include: true };
+}
+
+function renderConfig(
+  baseConfig: Record<string, unknown>,
+  configDir: string,
+): RenderResult {
+  let rendered: Record<string, unknown> = structuredClone(baseConfig);
+
+  // 1. Resolve portable instructions
+  const resolvedInstructions: string[] = [];
+  const skippedInstructions: string[] = [];
+  if (Array.isArray(rendered.instructions)) {
+    const nextInstructions: unknown[] = [];
+    for (const item of rendered.instructions) {
+      if (typeof item !== "string") {
+        nextInstructions.push(item);
+        continue;
+      }
+      const { resolved, include } = resolveInstructionForRender(item, configDir);
+      if (include) {
+        nextInstructions.push(resolved);
+        resolvedInstructions.push(resolved);
+      } else {
+        skippedInstructions.push(resolved);
+      }
+    }
+    rendered.instructions = nextInstructions;
+  }
+
+  // 2. Auto-detect rea MCP server
+  const rea = detectRea();
+  if (rea.found && rea.binary) {
+    const environment: Record<string, string> = {};
+    if (rea.ghidraDir) environment.GHIDRA_INSTALL_DIR = rea.ghidraDir;
+    if (rea.javaHome) environment.JAVA_HOME = rea.javaHome;
+
+    const reaServer: Record<string, unknown> = {
+      type: "local",
+      command: [rea.binary, "mcp"],
+      ...(Object.keys(environment).length > 0 ? { environment } : {}),
+      codemode: true,
+    };
+
+    if (isPlainObject(rendered.mcp)) {
+      const servers = isPlainObject(rendered.mcp.servers)
+        ? { ...rendered.mcp.servers }
+        : {};
+      servers.rea = reaServer;
+      rendered.mcp = { ...rendered.mcp, servers };
+    } else {
+      rendered = insertBeforeKey(rendered, "providers", "mcp", {
+        servers: { rea: reaServer },
+      });
+    }
+  } else if (isPlainObject(rendered.mcp) && isPlainObject(rendered.mcp.servers)) {
+    delete rendered.mcp.servers.rea;
+  }
+
+  // 3. Deep-merge opencode.local.json if present
+  const localOverridePath = join(configDir, LOCAL_OVERRIDE_FILE);
+  let hasLocalOverrides = false;
+  if (existsSync(localOverridePath)) {
+    let localRaw: unknown;
+    try {
+      localRaw = JSON.parse(readFileSync(localOverridePath, "utf8"));
+    } catch (err) {
+      throw new Error(
+        `Failed to parse ${localOverridePath}: ${(err as Error).message}`,
+      );
+    }
+    if (!isPlainObject(localRaw)) {
+      throw new Error(`${localOverridePath} must contain a JSON object`);
+    }
+    rendered = deepMerge(rendered, localRaw);
+    hasLocalOverrides = true;
+  }
+
+  // Clean up empty mcp.servers wrapper if nothing remains
+  if (
+    isPlainObject(rendered.mcp) &&
+    isPlainObject(rendered.mcp.servers) &&
+    Object.keys(rendered.mcp.servers).length === 0 &&
+    Object.keys(rendered.mcp).length === 1
+  ) {
+    delete rendered.mcp;
+  }
+
+  const json = JSON.stringify(rendered, null, 2) + "\n";
+  return {
+    config: rendered,
+    json,
+    rea,
+    hasLocalOverrides,
+    resolvedInstructions,
+    skippedInstructions,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Local File Collection & Sync State
+// ---------------------------------------------------------------------------
+
+function walkDirFiles(rootDir: string, relPrefix: string, out: string[]): void {
+  if (!existsSync(rootDir)) return;
+  const entries = readdirSync(rootDir).sort();
+  for (const name of entries) {
+    if (JUNK_BASENAMES.has(name) || name.startsWith("._")) continue;
+    const fullPath = join(rootDir, name);
+    const relPath = posix.join(relPrefix, name);
+
+    let st;
+    try {
+      st = statSync(fullPath);
+    } catch {
+      continue;
+    }
+
+    if (st.isDirectory()) {
+      walkDirFiles(fullPath, relPath, out);
+    } else if (st.isFile()) {
+      if (isAllowedSyncPath(relPath)) {
+        out.push(relPath);
+      }
+    }
+  }
+}
+
+function collectLocalSyncFiles(configDir: string): string[] {
+  const files: string[] = [];
+
+  for (const name of SYNC_TOP_FILES) {
+    const fullPath = join(configDir, name);
+    if (existsSync(fullPath)) {
+      try {
+        if (statSync(fullPath).isFile()) {
+          files.push(name);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  for (const dir of SYNC_DIRS) {
+    walkDirFiles(join(configDir, dir), dir, files);
+  }
+
+  return files.sort();
+}
+
+function loadSyncState(configDir: string): SyncState | null {
+  const statePath = join(configDir, SYNC_STATE_FILE);
+  if (!existsSync(statePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, "utf8"));
+    if (isPlainObject(parsed) && Array.isArray(parsed.managed_files)) {
+      return parsed as unknown as SyncState;
+    }
+  } catch {
+    // ignore corrupt state
+  }
+  return null;
+}
+
+function pruneEmptyParentDirs(filePath: string, stopRoot: string): void {
+  let cur = dirname(filePath);
+  const absRoot = resolve(stopRoot);
+  while (resolve(cur).startsWith(absRoot) && resolve(cur) !== absRoot) {
+    try {
+      const items = readdirSync(cur);
+      if (items.length === 0) {
+        rmSync(cur, { recursive: false });
+        cur = dirname(cur);
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+async function cmdPull(opts: Options): Promise<void> {
+  const prefix = opts.dryRun ? "[dry-run] " : "";
+  console.log(`${prefix}Fetching manifest from ${opts.url}/${MANIFEST_FILE}...`);
+  const { manifest, sha256: manifestSha } = await fetchManifest(opts.url);
+
+  const prevState = loadSyncState(opts.dir);
+  const remoteEntries = Object.entries(manifest.files).sort(([a], [b]) => a.localeCompare(b));
+
+  const toAdd: string[] = [];
+  const toUpdate: string[] = [];
+  const unchanged: string[] = [];
+
+  for (const [relPath, entry] of remoteEntries) {
+    const localPath = relPathToNative(opts.dir, relPath);
+    const localSha = readFileSha256(localPath);
+    if (localSha === null) {
+      toAdd.push(relPath);
+    } else if (opts.force || localSha !== entry.sha256) {
+      toUpdate.push(relPath);
+    } else {
+      unchanged.push(relPath);
+    }
+  }
+
+  const remoteKeySet = new Set(Object.keys(manifest.files));
+  const toRemove: string[] = [];
+  if (prevState) {
+    for (const relPath of prevState.managed_files) {
+      if (!remoteKeySet.has(relPath) && isAllowedSyncPath(relPath)) {
+        const localPath = relPathToNative(opts.dir, relPath);
+        if (existsSync(localPath)) {
+          toRemove.push(relPath);
+        }
+      }
+    }
+  }
+
+  const toDownload = [...toAdd, ...toUpdate];
+  const downloaded = new Map<string, Uint8Array>();
+
+  if (opts.dryRun) {
+    // Only fetch opencode.base.json if needed to preview rendered opencode.json
+    const localBasePath = join(opts.dir, BASE_CONFIG_FILE);
+    const needBase = toDownload.includes(BASE_CONFIG_FILE) || !existsSync(localBasePath);
+    if (needBase && manifest.files[BASE_CONFIG_FILE]) {
+      const bytes = await httpGetBytes(buildRemoteUrl(opts.url, BASE_CONFIG_FILE));
+      const actualSha = sha256Bytes(bytes);
+      const expectedSha = manifest.files[BASE_CONFIG_FILE]!.sha256;
+      if (actualSha !== expectedSha) {
+        throw new Error(
+          `SHA256 mismatch for ${BASE_CONFIG_FILE}: expected ${expectedSha}, got ${actualSha}`,
+        );
+      }
+      downloaded.set(BASE_CONFIG_FILE, bytes);
+    }
+  } else if (toDownload.length > 0) {
+    console.log(
+      `${prefix}Downloading ${toDownload.length} file(s) (${toAdd.length} new, ${toUpdate.length} updated)...`,
+    );
+    const batch = await httpDownloadBatch(opts.url, toDownload);
+    for (const relPath of toDownload) {
+      const bytes = batch.get(relPath);
+      if (!bytes) {
+        throw new Error(`Missing downloaded payload for ${relPath}`);
+      }
+      const actualSha = sha256Bytes(bytes);
+      const expectedSha = manifest.files[relPath]!.sha256;
+      if (actualSha !== expectedSha) {
+        throw new Error(
+          `SHA256 mismatch for ${relPath}: expected ${expectedSha}, got ${actualSha}`,
+        );
+      }
+      downloaded.set(relPath, bytes);
+    }
+  }
+
+  // Obtain base config JSON (either freshly downloaded or cached locally)
+  let baseBytes = downloaded.get(BASE_CONFIG_FILE);
+  if (!baseBytes) {
+    const localBasePath = join(opts.dir, BASE_CONFIG_FILE);
+    if (existsSync(localBasePath)) {
+      baseBytes = new Uint8Array(readFileSync(localBasePath));
+    } else {
+      throw new Error(`Manifest did not include ${BASE_CONFIG_FILE}`);
+    }
+  }
+  const baseConfig = JSON.parse(new TextDecoder().decode(baseBytes)) as Record<string, unknown>;
+  const rendered = renderConfig(baseConfig, opts.dir);
+
+  const renderedPath = join(opts.dir, RENDERED_CONFIG_FILE);
+  const existingRenderedSha = readFileSha256(renderedPath);
+  const newRenderedSha = sha256Bytes(rendered.json);
+  const renderedChanged = opts.force || existingRenderedSha !== newRenderedSha;
+
+  const pkgChanged = toAdd.includes("package.json") || toUpdate.includes("package.json");
+  const nodeModulesMissing = !existsSync(join(opts.dir, "node_modules"));
+  const hasPackageJson = remoteKeySet.has("package.json") || existsSync(join(opts.dir, "package.json"));
+  const needsBunInstall = hasPackageJson && (pkgChanged || nodeModulesMissing);
+
+  if (opts.dryRun) {
+    console.log(`\nDry-run summary for ${opts.dir}:`);
+    for (const p of toAdd) console.log(`  + ${p}`);
+    for (const p of toUpdate) console.log(`  ~ ${p}`);
+    for (const p of toRemove) console.log(`  - ${p}`);
+    console.log(
+      `  ${renderedChanged ? "~" : "="} ${RENDERED_CONFIG_FILE} (${renderedChanged ? "would render" : "in-sync"})`,
+    );
+    console.log(
+      `  rea MCP: ${rendered.rea.found ? `detected (${rendered.rea.binary})` : "not found (omitted)"}`,
+    );
+    if (rendered.skippedInstructions.length > 0) {
+      console.log(`  skipped missing instructions: ${rendered.skippedInstructions.join(", ")}`);
+    }
+    if (needsBunInstall) {
+      console.log(`  would run: bun install in ${opts.dir}`);
+    }
+    console.log(
+      `\nTotals: +${toAdd.length} add, ~${toUpdate.length} update, -${toRemove.length} remove, =${unchanged.length} unchanged`,
+    );
+    return;
+  }
+
+  mkdirSync(opts.dir, { recursive: true });
+
+  // Write downloaded files atomically
+  for (const relPath of toDownload) {
+    const targetPath = relPathToNative(opts.dir, relPath);
+    writeFileAtomic(targetPath, downloaded.get(relPath)!);
+  }
+
+  // Remove deleted managed files
+  for (const relPath of toRemove) {
+    const targetPath = relPathToNative(opts.dir, relPath);
+    try {
+      const st = lstatSync(targetPath);
+      if (st.isFile() || st.isSymbolicLink()) {
+        unlinkSync(targetPath);
+        pruneEmptyParentDirs(targetPath, opts.dir);
+      }
+    } catch {
+      // ignore if already removed
+    }
+  }
+
+  // Write rendered opencode.json atomically
+  if (renderedChanged) {
+    writeFileAtomic(renderedPath, rendered.json);
+  }
+
+  // Run bun install if package.json changed or node_modules missing
+  let bunInstallRan = false;
+  if (needsBunInstall) {
+    console.log(`Running bun install in ${opts.dir}...`);
+    const proc = Bun.spawn([process.execPath, "install"], {
+      cwd: opts.dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [outText, errText, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `bun install failed (${exitCode}):\n${errText.trim() || outText.trim()}`,
+      );
+    }
+    bunInstallRan = true;
+  }
+
+  // Save .sync-state.json atomically
+  const nextState: SyncState = {
+    version: 1,
+    url: opts.url,
+    last_sync: new Date().toISOString(),
+    manifest_sha256: manifestSha,
+    managed_files: Object.keys(manifest.files).sort(),
+  };
+  writeFileAtomic(join(opts.dir, SYNC_STATE_FILE), JSON.stringify(nextState, null, 2) + "\n");
+
+  console.log(`\nSynced ${opts.dir} from ${opts.url} (manifest updated ${manifest.updated_at})`);
+  console.log(
+    `  Files: +${toAdd.length} added, ~${toUpdate.length} updated, -${toRemove.length} removed, =${unchanged.length} unchanged`,
+  );
+  console.log(
+    `  Config: ${RENDERED_CONFIG_FILE} ${renderedChanged ? "rendered" : "unchanged"}` +
+      (rendered.hasLocalOverrides ? ` (merged ${LOCAL_OVERRIDE_FILE})` : ""),
+  );
+  console.log(
+    `  REA MCP: ${
+      rendered.rea.found
+        ? `enabled (${rendered.rea.binary}` +
+          (rendered.rea.ghidraDir ? `, ghidra=${rendered.rea.ghidraDir}` : "") +
+          (rendered.rea.javaHome ? `, java=${rendered.rea.javaHome}` : "") +
+          `)`
+        : "not installed (omitted)"
+    }`,
+  );
+  if (rendered.skippedInstructions.length > 0) {
+    console.log(`  Instructions skipped (missing): ${rendered.skippedInstructions.join(", ")}`);
+  }
+  if (bunInstallRan) {
+    console.log(`  Dependencies: bun install completed`);
+  }
+}
+
+async function cmdPush(opts: Options): Promise<void> {
+  const localConfigPath = join(opts.dir, RENDERED_CONFIG_FILE);
+  if (!existsSync(localConfigPath)) {
+    throw new Error(`${localConfigPath} not found`);
+  }
+
+  const rawConfig = JSON.parse(readFileSync(localConfigPath, "utf8"));
+  if (!isPlainObject(rawConfig)) {
+    throw new Error(`${localConfigPath} must contain a JSON object`);
+  }
+
+  const baseConfig = buildPortableBaseConfig(rawConfig, opts.dir);
+  const baseJson = JSON.stringify(baseConfig, null, 2) + "\n";
+
+  // Safety check: ensure homedir did not leak into portable opencode.base.json
+  const home = homedir().replace(/[\\/]+$/, "");
+  if (baseJson.includes(home)) {
+    console.warn(
+      `Warning: ${BASE_CONFIG_FILE} still contains home directory path (${home})`,
+    );
+  }
+
+  const syncedRelPaths = collectLocalSyncFiles(opts.dir);
+  const payload = new Map<string, Uint8Array>();
+  payload.set(BASE_CONFIG_FILE, new TextEncoder().encode(baseJson));
+
+  for (const relPath of syncedRelPaths) {
+    const fullPath = relPathToNative(opts.dir, relPath);
+    payload.set(relPath, new Uint8Array(readFileSync(fullPath)));
+  }
+
+  const sortedKeys = Array.from(payload.keys()).sort();
+  const manifestFiles: Record<string, ManifestEntry> = {};
+  let totalBytes = 0;
+  for (const relPath of sortedKeys) {
+    const bytes = payload.get(relPath)!;
+    manifestFiles[relPath] = {
+      sha256: sha256Bytes(bytes),
+      size: bytes.byteLength,
+    };
+    totalBytes += bytes.byteLength;
+  }
+
+  const manifest: Manifest = {
+    version: 1,
+    updated_at: new Date().toISOString(),
+    files: manifestFiles,
+  };
+  const manifestJson = JSON.stringify(manifest, null, 2) + "\n";
+
+  if (opts.dryRun) {
+    console.log(
+      `[dry-run] Would publish ${sortedKeys.length} file(s) (${formatBytes(totalBytes)}) to ${opts.ssh}:${opts.remoteDir}`,
+    );
+    for (const relPath of sortedKeys) {
+      const entry = manifestFiles[relPath]!;
+      console.log(`  ${entry.sha256.slice(0, 12)}  ${String(entry.size).padStart(7)}  ${relPath}`);
+    }
+    return;
+  }
+
+  const tarBin = IS_WIN ? Bun.which("tar.exe") ?? Bun.which("tar") : Bun.which("tar");
+  const sshBin = IS_WIN ? Bun.which("ssh.exe") ?? Bun.which("ssh") : Bun.which("ssh");
+  if (!tarBin) throw new Error("tar not found in PATH");
+  if (!sshBin) throw new Error("ssh not found in PATH");
+
+  const stagingDir = mkdtempSync(join(tmpdir(), "opencode-sync-push-"));
+  try {
+    for (const [relPath, bytes] of payload.entries()) {
+      const dest = join(stagingDir, ...relPath.split("/"));
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, bytes, { mode: 0o644 });
+    }
+    writeFileSync(join(stagingDir, MANIFEST_FILE), manifestJson, { mode: 0o644 });
+
+    // Create gzipped tar archive in memory (COPYFILE_DISABLE=1 suppresses macOS ._* files)
+    const tarProc = Bun.spawn([tarBin, "-czf", "-", "-C", stagingDir, "."], {
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [tarBytes, tarStderr, tarCode] = await Promise.all([
+      new Response(tarProc.stdout).arrayBuffer(),
+      new Response(tarProc.stderr).text(),
+      tarProc.exited,
+    ]);
+
+    if (tarCode !== 0) {
+      throw new Error(`tar failed (${tarCode}): ${tarStderr.trim()}`);
+    }
+
+    const remoteParent = posix.dirname(opts.remoteDir);
+    const remoteName = posix.basename(opts.remoteDir);
+    const remoteScript = [
+      "set -eu",
+      `parent=${shellQuote(remoteParent)}`,
+      `target=${shellQuote(opts.remoteDir)}`,
+      `tmp="$parent/.${remoteName}.tmp.$$"`,
+      `old="$parent/.${remoteName}.old.$$"`,
+      'cleanup() { rm -rf "$tmp"; }',
+      "trap cleanup EXIT",
+      'mkdir -p "$parent"',
+      'rm -rf "$tmp" "$old"',
+      'mkdir -p "$tmp"',
+      'tar -xzf - -C "$tmp"',
+      'chmod -R a+rX "$tmp"',
+      'if [ -e "$target" ]; then mv "$target" "$old"; fi',
+      'mv "$tmp" "$target"',
+      'rm -rf "$old"',
+    ].join("\n");
+
+    const sshArgs = [sshBin];
+    if (opts.sshKey) {
+      sshArgs.push("-i", opts.sshKey);
+    }
+    sshArgs.push("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", opts.ssh, remoteScript);
+
+    console.log(
+      `Publishing ${sortedKeys.length} file(s) (${formatBytes(totalBytes)}, ${formatBytes(tarBytes.byteLength)} gzipped) to ${opts.ssh}:${opts.remoteDir}...`,
+    );
+
+    const sshProc = Bun.spawn(sshArgs, {
+      stdin: new Uint8Array(tarBytes),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [sshOut, sshErr, sshCode] = await Promise.all([
+      new Response(sshProc.stdout).text(),
+      new Response(sshProc.stderr).text(),
+      sshProc.exited,
+    ]);
+
+    if (sshCode !== 0) {
+      throw new Error(
+        `ssh upload failed (${sshCode}): ${sshErr.trim() || sshOut.trim() || "unknown error"}`,
+      );
+    }
+
+    console.log(`Published successfully!`);
+    console.log(`  Manifest: ${opts.url}/${MANIFEST_FILE}`);
+    console.log(`  Base cfg: ${opts.url}/${BASE_CONFIG_FILE}`);
+    console.log(`  Files:    ${sortedKeys.length} (${formatBytes(totalBytes)})`);
+    console.log(`  Updated:  ${manifest.updated_at}`);
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
+async function cmdStatus(opts: Options): Promise<void> {
+  const { manifest } = await fetchManifest(opts.url);
+  const prevState = loadSyncState(opts.dir);
+
+  const remoteKeys = Object.keys(manifest.files).sort();
+  const remoteKeySet = new Set(remoteKeys);
+
+  const missing: string[] = [];
+  const modified: string[] = [];
+  const inSync: string[] = [];
+  let baseCacheStatus = "in-sync";
+
+  for (const relPath of remoteKeys) {
+    const entry = manifest.files[relPath]!;
+    const localPath = relPathToNative(opts.dir, relPath);
+    const localSha = readFileSha256(localPath);
+
+    if (relPath === BASE_CONFIG_FILE) {
+      if (localSha === null) baseCacheStatus = "not cached locally";
+      else if (localSha !== entry.sha256) baseCacheStatus = "outdated";
+      else baseCacheStatus = "in-sync";
+      continue;
+    }
+
+    if (localSha === null) {
+      missing.push(relPath);
+    } else if (localSha !== entry.sha256) {
+      modified.push(relPath);
+    } else {
+      inSync.push(relPath);
+    }
+  }
+
+  const deletedRemotely: string[] = [];
+  if (prevState) {
+    for (const relPath of prevState.managed_files) {
+      if (relPath === BASE_CONFIG_FILE) continue;
+      if (!remoteKeySet.has(relPath) && isAllowedSyncPath(relPath)) {
+        if (existsSync(relPathToNative(opts.dir, relPath))) {
+          deletedRemotely.push(relPath);
+        }
+      }
+    }
+  }
+
+  const localFiles = collectLocalSyncFiles(opts.dir);
+  const localOnly = localFiles.filter(
+    (relPath) => !remoteKeySet.has(relPath) && !deletedRemotely.includes(relPath),
+  );
+
+  // Fetch remote opencode.base.json in memory to compare rendered opencode.json
+  const baseBytes = await httpGetBytes(buildRemoteUrl(opts.url, BASE_CONFIG_FILE));
+  const baseConfig = JSON.parse(new TextDecoder().decode(baseBytes)) as Record<string, unknown>;
+  const rendered = renderConfig(baseConfig, opts.dir);
+
+  const localRenderedPath = join(opts.dir, RENDERED_CONFIG_FILE);
+  const localRenderedSha = readFileSha256(localRenderedPath);
+  const expectedRenderedSha = sha256Bytes(rendered.json);
+  const renderedStatus =
+    localRenderedSha === null
+      ? "missing"
+      : localRenderedSha === expectedRenderedSha
+        ? "in-sync"
+        : "differs";
+
+  console.log(`OpenCode Sync Status`);
+  console.log(`  Remote:  ${opts.url} (updated ${manifest.updated_at})`);
+  console.log(`  Local:   ${opts.dir}`);
+  if (prevState) {
+    console.log(`  Synced:  ${prevState.last_sync}`);
+  }
+  console.log(`  Base:    ${BASE_CONFIG_FILE} (${baseCacheStatus})`);
+  console.log(
+    `  Config:  ${RENDERED_CONFIG_FILE} (${renderedStatus})` +
+      (rendered.hasLocalOverrides ? ` [with ${LOCAL_OVERRIDE_FILE}]` : ""),
+  );
+  console.log(
+    `  REA MCP: ${rendered.rea.found ? `detected (${rendered.rea.binary})` : "not installed (omitted)"}`,
+  );
+  console.log(
+    `  Files:   =${inSync.length} in-sync, +${missing.length} missing, ~${modified.length} modified, -${deletedRemotely.length} deleted remotely, ?${localOnly.length} local-only`,
+  );
+
+  for (const p of missing) console.log(`  + ${p} (missing locally)`);
+  for (const p of modified) console.log(`  ~ ${p} (differs from remote)`);
+  for (const p of deletedRemotely) console.log(`  - ${p} (removed remotely)`);
+  for (const p of localOnly) console.log(`  ? ${p} (local only, unpushed)`);
+}
+
+async function cmdRender(opts: Options): Promise<void> {
+  const basePath = join(opts.dir, BASE_CONFIG_FILE);
+  if (!existsSync(basePath)) {
+    throw new Error(
+      `${basePath} not found — run 'opencode-sync pull' first to fetch ${BASE_CONFIG_FILE}`,
+    );
+  }
+
+  const baseConfig = JSON.parse(readFileSync(basePath, "utf8"));
+  if (!isPlainObject(baseConfig)) {
+    throw new Error(`${basePath} must contain a JSON object`);
+  }
+
+  const rendered = renderConfig(baseConfig, opts.dir);
+  const targetPath = join(opts.dir, RENDERED_CONFIG_FILE);
+  const existingSha = readFileSha256(targetPath);
+  const newSha = sha256Bytes(rendered.json);
+  const changed = opts.force || existingSha !== newSha;
+
+  if (opts.dryRun) {
+    console.log(
+      `[dry-run] ${targetPath}: ${changed ? "would update" : "already in-sync"}` +
+        (rendered.hasLocalOverrides ? ` (merged ${LOCAL_OVERRIDE_FILE})` : ""),
+    );
+    console.log(
+      `  REA MCP: ${rendered.rea.found ? `enabled (${rendered.rea.binary})` : "not installed (omitted)"}`,
+    );
+    console.log(`  Instructions: ${rendered.resolvedInstructions.join(", ")}`);
+    if (rendered.skippedInstructions.length > 0) {
+      console.log(`  Skipped missing: ${rendered.skippedInstructions.join(", ")}`);
+    }
+    return;
+  }
+
+  if (changed) {
+    writeFileAtomic(targetPath, rendered.json);
+  }
+
+  console.log(
+    `${targetPath}: ${changed ? "rendered" : "unchanged"}` +
+      (rendered.hasLocalOverrides ? ` (merged ${LOCAL_OVERRIDE_FILE})` : ""),
+  );
+  console.log(
+    `  REA MCP: ${rendered.rea.found ? `enabled (${rendered.rea.binary})` : "not installed (omitted)"}`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point
+// ---------------------------------------------------------------------------
+
+async function main(): Promise<void> {
+  const opts = parseArgs(process.argv.slice(2));
+  switch (opts.command) {
+    case "help":
+      printHelp();
+      return;
+    case "pull":
+      await cmdPull(opts);
+      return;
+    case "push":
+      await cmdPush(opts);
+      return;
+    case "status":
+      await cmdStatus(opts);
+      return;
+    case "render":
+      await cmdRender(opts);
+      return;
+  }
+}
+
+main().catch((err) => {
+  console.error(`opencode-sync error: ${(err as Error).message}`);
+  process.exit(1);
+});
