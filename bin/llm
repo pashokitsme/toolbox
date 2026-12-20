@@ -169,12 +169,105 @@ function extractModelFlag(args: string[]): { model: string | null; rest: string[
 }
 
 // ---------------------------------------------------------------------------
+// Tailscale peer liveness check (instant ~25ms local IPC, avoids HTTP/SSH timeouts)
+// ---------------------------------------------------------------------------
+
+interface TailscalePeerState {
+  hostName: string;
+  online: boolean;
+  lastSeen?: string;
+}
+
+let cachedTsStatus: any | undefined;
+
+function getTailscaleStatusJson(): any | null {
+  if (cachedTsStatus !== undefined) return cachedTsStatus;
+  const tsBin = IS_WIN ? Bun.which("tailscale.exe") || Bun.which("tailscale") : Bun.which("tailscale");
+  if (!tsBin) {
+    cachedTsStatus = null;
+    return null;
+  }
+  try {
+    const res = Bun.spawnSync([tsBin, "status", "--json"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (res.exitCode !== 0 || !res.stdout) {
+      cachedTsStatus = null;
+      return null;
+    }
+    const parsed = JSON.parse(res.stdout.toString());
+    if (parsed?.BackendState !== "Running") {
+      cachedTsStatus = null;
+      return null;
+    }
+    cachedTsStatus = parsed;
+    return parsed;
+  } catch {
+    cachedTsStatus = null;
+    return null;
+  }
+}
+
+function getTailscalePeer(urlOrHost: string): TailscalePeerState | null {
+  if (!urlOrHost) return null;
+  let target = urlOrHost.trim();
+  try {
+    if (target.includes("://")) {
+      target = new URL(target).hostname;
+    }
+  } catch {
+    // keep raw target
+  }
+  const targetLower = target.toLowerCase();
+  const st = getTailscaleStatusJson();
+  if (!st) return null;
+
+  const matches = (node: any): boolean => {
+    if (!node || typeof node !== "object") return false;
+    const ips: string[] = Array.isArray(node.TailscaleIPs) ? node.TailscaleIPs : [];
+    if (ips.includes(target)) return true;
+    const host = String(node.HostName || "").toLowerCase();
+    const dns = String(node.DNSName || "").replace(/\.$/, "").toLowerCase();
+    return host === targetLower || dns === targetLower || dns.startsWith(`${targetLower}.`);
+  };
+
+  if (matches(st.Self)) {
+    return { hostName: String(st.Self.HostName || target), online: true };
+  }
+
+  for (const peer of Object.values(st.Peer || {}) as any[]) {
+    if (matches(peer)) {
+      return {
+        hostName: String(peer.HostName || target),
+        online: Boolean(peer.Online),
+        lastSeen: typeof peer.LastSeen === "string" ? peer.LastSeen : undefined,
+      };
+    }
+  }
+  return null;
+}
+
+function formatLastSeen(iso?: string): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const ageSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (ageSec < 60) return `${ageSec}s ago`;
+  if (ageSec < 3600) return `${Math.floor(ageSec / 60)}m ago`;
+  if (ageSec < 86400) return `${Math.floor(ageSec / 3600)}h ${Math.floor((ageSec % 3600) / 60)}m ago`;
+  return `${Math.floor(ageSec / 86400)}d ago`;
+}
+
+// ---------------------------------------------------------------------------
 // Strata backend (local Windows PowerShell or SSH to desktop-866q781)
 // ---------------------------------------------------------------------------
 
 interface StrataStatus {
   configured: boolean;
   online: boolean;
+  hostOffline?: boolean;
+  lastSeen?: string;
   models: string[];
   error?: string;
 }
@@ -183,6 +276,16 @@ async function checkStrataStatus(cfg: ResolvedConfig): Promise<StrataStatus> {
   if (!cfg.strataUrl) {
     return { configured: false, online: false, models: [], error: "not configured" };
   }
+  const peer = getTailscalePeer(cfg.strataUrl);
+  if (peer && !peer.online) {
+    return {
+      configured: true,
+      online: false,
+      hostOffline: true,
+      lastSeen: peer.lastSeen,
+      models: [],
+    };
+  }
   const headers: Record<string, string> = {};
   if (cfg.strataApiKey) {
     headers.Authorization = `Bearer ${cfg.strataApiKey}`;
@@ -190,7 +293,7 @@ async function checkStrataStatus(cfg: ResolvedConfig): Promise<StrataStatus> {
   try {
     const res = await fetch(`${cfg.strataUrl}/v1/models`, {
       headers,
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(1500),
     });
     if (!res.ok) {
       return { configured: true, online: false, models: [], error: `HTTP ${res.status}` };
@@ -214,6 +317,14 @@ async function runStrataPowerShell(cfg: ResolvedConfig, psCommand: string): Prom
     const pwsh = Bun.which("pwsh") || Bun.which("powershell.exe") || "powershell.exe";
     cmd = [pwsh, "-NoProfile", "-Command", psCommand];
   } else {
+    const peer = getTailscalePeer(cfg.strataUrl || cfg.strataSsh);
+    if (peer && !peer.online) {
+      const seen = formatLastSeen(peer.lastSeen);
+      console.error(
+        `${C.yellow}${peer.hostName} is offline in Tailscale${seen ? ` (last seen ${seen})` : ""}.${C.reset}`,
+      );
+      return 1;
+    }
     const sshBin = IS_WIN ? Bun.which("ssh.exe") || "ssh" : Bun.which("ssh") || "ssh";
     cmd = [sshBin, "-o", "ConnectTimeout=8", cfg.strataSsh, psCommand];
   }
@@ -242,6 +353,15 @@ interface ColabStatusResult {
 async function checkColabStatus(cfg: ResolvedConfig): Promise<ColabStatusResult> {
   if (!cfg.colabUrl) {
     return { configured: false, reachable: false, error: "not configured" };
+  }
+  const peer = getTailscalePeer(cfg.colabUrl);
+  if (peer && !peer.online) {
+    const seen = formatLastSeen(peer.lastSeen);
+    return {
+      configured: true,
+      reachable: false,
+      error: `${peer.hostName} offline in Tailscale${seen ? ` (last seen ${seen})` : ""}`,
+    };
   }
   try {
     const res = await fetch(`${cfg.colabUrl}/_colab/usage`, {
@@ -388,8 +508,11 @@ async function cmdStatus(cfg: ResolvedConfig): Promise<number> {
     if (strata.models.length > 0) {
       console.log(`  Model:    ${strata.models.map((m) => `strata/${m}`).join(", ")}`);
     }
+  } else if (strata.hostOffline) {
+    const seen = formatLastSeen(strata.lastSeen);
+    console.log(`${strataLabel}: ${C.dim}host offline${seen ? ` (last seen ${seen})` : ""}${C.reset}`);
   } else {
-    console.log(`${strataLabel}: ${C.dim}offline${C.reset}`);
+    console.log(`${strataLabel}: ${C.dim}stopped${C.reset}`);
   }
 
   console.log("");
