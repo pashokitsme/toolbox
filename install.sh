@@ -462,6 +462,18 @@ link_tree "$REPO/bin" "$BIN" "gone from bin/"
 if [ "$WITH_CONFIG" = 1 ] && [ -d "$REPO/config" ]; then
 	say "linking configs from $REPO/config into $CONFIG_DIR"
 	link_tree "$REPO/config" "$CONFIG_DIR" "gone from config/"
+	# Link OS-specific Ghostty overrides (gitignored platform.conf inside config/ghostty/)
+	if [ -d "$REPO/config/ghostty" ]; then
+		case "$(uname -s)" in
+		Darwin) __ghostty_plat="macos.conf" ;;
+		*)      __ghostty_plat="linux.conf" ;;
+		esac
+		if [ -f "$REPO/config/ghostty/$__ghostty_plat" ]; then
+			run ln -sfn "$__ghostty_plat" "$REPO/config/ghostty/platform.conf"
+			note "  linked   ghostty/platform.conf -> $__ghostty_plat"
+		fi
+		unset __ghostty_plat
+	fi
 fi
 
 if [ "$WITH_SKILLS" = 1 ] && [ -d "$REPO/skills" ]; then

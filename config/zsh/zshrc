@@ -13,19 +13,25 @@ autoload -Uz compinit && compinit
 zstyle ':completion::complete:*' use-cache 1
 export ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=#757575'
 
-# macOS-style word navigation, deletion & Shift-selection in ZLE
+# Cross-platform (macOS + Linux) word/line navigation, deletion & Shift-selection in ZLE
 WORDCHARS='*?_[]~=&;!#$%^(){}<>'
 
-bindkey "^[[1;3D" backward-word       # Option+←
-bindkey "^[[1;3C" forward-word        # Option+→
-bindkey "^[b"     backward-word       # Option+← (Ghostty esc:b)
-bindkey "^[f"     forward-word        # Option+→ (Ghostty esc:f)
-bindkey "^A"      beginning-of-line   # Cmd+←
-bindkey "^E"      end-of-line         # Cmd+→
+bindkey "^[[1;3D" backward-word       # Option/Alt+←
+bindkey "^[[1;3C" forward-word        # Option/Alt+→
+bindkey "^[b"     backward-word       # Option/Alt+← (Ghostty esc:b)
+bindkey "^[f"     forward-word        # Option/Alt+→ (Ghostty esc:f)
+bindkey "^[[1;5D" backward-word       # Ctrl+← (Linux)
+bindkey "^[[1;5C" forward-word        # Ctrl+→ (Linux)
+bindkey "^A"      beginning-of-line   # Cmd+← / Ctrl+A
+bindkey "^E"      end-of-line         # Cmd+→ / Ctrl+E
 bindkey "^[[H"    beginning-of-line   # Home
+bindkey "^[OH"    beginning-of-line   # Home (app mode)
 bindkey "^[[F"    end-of-line         # End
-bindkey "^[^?"    backward-kill-word  # Option+Backspace
-bindkey "^[d"     kill-word           # Option+Delete
+bindkey "^[OF"    end-of-line         # End (app mode)
+bindkey "^[^?"    backward-kill-word  # Option/Alt+Backspace
+bindkey "^[[127;5u" backward-kill-word # Ctrl+Backspace (CSI u)
+bindkey "^[d"     kill-word           # Option/Alt+Delete
+bindkey "^[[3;5~" kill-word           # Ctrl+Delete (Linux)
 bindkey "^U"      backward-kill-line  # Cmd+Backspace (to start of line, not whole line)
 bindkey "^K"      kill-line           # Cmd+Delete (to end of line)
 
@@ -86,12 +92,12 @@ function _zle_cut_region() {
 	fi
 }
 
-zle -N shift-backward-char    _zle_shift_select
-zle -N shift-forward-char     _zle_shift_select
-zle -N shift-backward-word    _zle_shift_select
-zle -N shift-forward-word     _zle_shift_select
+zle -N shift-backward-char     _zle_shift_select
+zle -N shift-forward-char      _zle_shift_select
+zle -N shift-backward-word     _zle_shift_select
+zle -N shift-forward-word      _zle_shift_select
 zle -N shift-beginning-of-line _zle_shift_select
-zle -N shift-end-of-line      _zle_shift_select
+zle -N shift-end-of-line       _zle_shift_select
 
 zle -N deselect-backward-char     _zle_deselect_move
 zle -N deselect-forward-char      _zle_deselect_move
@@ -102,17 +108,20 @@ zle -N deselect-end-of-line       _zle_deselect_move
 
 zle -N region-backward-delete-char _zle_kill_region_or_widget
 zle -N region-delete-char          _zle_kill_region_or_widget
+zle -N region-backward-kill-word   _zle_kill_region_or_widget
 zle -N self-insert                 _zle_self_insert_replace
 zle -N zle-cut-region              _zle_cut_region
 zle -N zle-copy-region             _zle_copy_region
 
-# Shift selection bindings
+# Shift selection bindings (macOS + Linux)
 bindkey "^[[1;2D" shift-backward-char     # Shift+←
 bindkey "^[[1;2C" shift-forward-char      # Shift+→
-bindkey "^[[1;4D" shift-backward-word     # Option+Shift+←
-bindkey "^[[1;4C" shift-forward-word      # Option+Shift+→
-bindkey "^[[1;2H" shift-beginning-of-line # Cmd+Shift+←
-bindkey "^[[1;2F" shift-end-of-line       # Cmd+Shift+→
+bindkey "^[[1;4D" shift-backward-word     # Option/Alt+Shift+←
+bindkey "^[[1;4C" shift-forward-word      # Option/Alt+Shift+→
+bindkey "^[[1;6D" shift-backward-word     # Ctrl+Shift+← (Linux)
+bindkey "^[[1;6C" shift-forward-word      # Ctrl+Shift+→ (Linux)
+bindkey "^[[1;2H" shift-beginning-of-line # Cmd+Shift+← / Shift+Home
+bindkey "^[[1;2F" shift-end-of-line       # Cmd+Shift+→ / Shift+End
 
 # Clear selection on normal movement
 bindkey "^[[D"    deselect-backward-char
@@ -121,19 +130,26 @@ bindkey "^[[C"    deselect-forward-char
 bindkey "^[OC"    deselect-forward-char
 bindkey "^[[1;3D" deselect-backward-word
 bindkey "^[[1;3C" deselect-forward-word
+bindkey "^[[1;5D" deselect-backward-word
+bindkey "^[[1;5C" deselect-forward-word
 bindkey "^[b"     deselect-backward-word
 bindkey "^[f"     deselect-forward-word
 bindkey "^A"      deselect-beginning-of-line
 bindkey "^E"      deselect-end-of-line
 bindkey "^[[H"    deselect-beginning-of-line
+bindkey "^[OH"    deselect-beginning-of-line
 bindkey "^[[F"    deselect-end-of-line
+bindkey "^[OF"    deselect-end-of-line
 
 # Delete / Cut / Copy active selection
 bindkey "^?"      region-backward-delete-char # Backspace
-bindkey "^H"      region-backward-delete-char
 bindkey "^[[3~"   region-delete-char          # Delete (Fn+Backspace)
 bindkey "^[[900~" zle-cut-region              # Cmd+X
 bindkey "^[[901~" zle-copy-region             # Cmd+Shift+C
+case "$OSTYPE" in
+	darwin*) bindkey "^H" region-backward-delete-char ;;
+	*)       bindkey "^H" region-backward-kill-word ;; # Linux Ctrl+Backspace
+esac
 
 path=("$HOME/.local/bin" "$HOME/.bun/bin" $path)
 typeset -U path
