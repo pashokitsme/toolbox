@@ -245,7 +245,7 @@ async function checkColabStatus(cfg: ResolvedConfig): Promise<ColabStatusResult>
   }
   try {
     const res = await fetch(`${cfg.colabUrl}/_colab/usage`, {
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(15000),
     });
     const data = (await res.json()) as any;
     if (res.ok && data?.status) {
@@ -421,7 +421,13 @@ async function cmdStatus(cfg: ResolvedConfig): Promise<number> {
       );
     }
     if (s.last_error) {
-      console.log(`  Error:    ${C.red}${s.last_error}${C.reset}`);
+      const errAgeSec =
+        typeof s.last_error_at === "number"
+          ? Math.max(0, Math.floor(Date.now() / 1000) - s.last_error_at)
+          : null;
+      const ageLabel = errAgeSec !== null ? ` (${formatDuration(errAgeSec)} ago)` : "";
+      const errColor = errAgeSec !== null && errAgeSec > 900 ? C.dim : C.red;
+      console.log(`  Last err: ${errColor}${s.last_error}${ageLabel}${C.reset}`);
     }
     if (Array.isArray(colab.runtimes) && colab.runtimes.length > 0) {
       const rts = colab.runtimes
