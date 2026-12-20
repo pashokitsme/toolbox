@@ -49,7 +49,6 @@ ONLY_TOOLS=()
 # it is skipped cleanly so install.sh still finishes with exit 0.
 PRIVATE_REPOS=(
 	"avito|https://github.com/pashokitsme/avito.git|avito:bin/avito.ts,adoc-avito:src/adoc-provider/main.ts|avito:skills/avito"
-	"colab|https://github.com/pashokitsme/colab.git|colab-ctl:bin/colab-ctl.ts,colab-gemma4-up:bin/colab-gemma4-up,colab-qwen4-up:bin/colab-qwen4-up,colab-qwen4-125b-up:bin/colab-qwen4-125b-up,colab-qwen4-35b-up:bin/colab-qwen4-35b-up,colab-muse-up:bin/colab-muse-up,colab-status:bin/colab-status,colab-down:bin/colab-down,colab-gemma4-status:bin/colab-status,colab-gemma4-down:bin/colab-down,colab-qwen4-status:bin/colab-status,colab-qwen4-down:bin/colab-down,colab-muse-status:bin/colab-status,colab-muse-down:bin/colab-down|"
 )
 if [ -n "${TOOLBOX_PRIVATE_REPOS:-}" ]; then
 	PRIVATE_REPOS=()
@@ -550,7 +549,7 @@ if [ "${#ONLY_TOOLS[@]}" -eq 0 ]; then
 			say "  missing  $1 — $2"
 		fi
 	}
-	check bun "glab-mrs, adoc, avito, colab, mcz, claude-guard"
+	check bun "glab-mrs, adoc, avito, llm, opencode-sync, mcz, claude-guard"
 	check glab "glab-mrs"
 	check magick "mcz"
 	check ffmpeg "mcz"

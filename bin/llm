@@ -1,0 +1,626 @@
+#!/usr/bin/env bun
+/**
+ * Unified LLM controller for local Strata (Windows GPU) and remote Colab GPU proxy daemon.
+ *
+ * Zero external dependencies — reads endpoints & keys directly from
+ * ~/.config/opencode/opencode.json (or env overrides) so it works identically on
+ * macOS, Linux, and Windows (`bun path\to\llm`).
+ *
+ * Usage:
+ *   llm [status]                         Show status of Strata & Colab (GPU, models, CCU)
+ *   llm start strata                     Start local Strata server on desktop-866q781
+ *   llm start <35b|125b|muse|gemma4>     Start/hot-switch a Colab GPU model (+ extra flags)
+ *   llm start colab [profile] [flags]    Same as above (default profile: 35b)
+ *   llm stop [strata|colab|all]          Stop target (default: stop everything running)
+ *   llm logs [colab|strata] [-f] [-n N]  Show or follow server logs
+ *   llm reconnect                        Restart Colab SSH tunnel on proxy daemon
+ *   llm ls | models                      List available profiles & resolved endpoints
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const IS_WIN = process.platform === "win32";
+const IS_TTY = Boolean(process.stdout.isTTY);
+
+const C = {
+  reset: IS_TTY ? "\x1b[0m" : "",
+  bold: IS_TTY ? "\x1b[1m" : "",
+  dim: IS_TTY ? "\x1b[2m" : "",
+  green: IS_TTY ? "\x1b[32m" : "",
+  yellow: IS_TTY ? "\x1b[33m" : "",
+  red: IS_TTY ? "\x1b[31m" : "",
+  cyan: IS_TTY ? "\x1b[36m" : "",
+};
+
+const COLAB_PROFILE_ALIASES: Record<string, string> = {
+  "35b": "qwen4-35b",
+  "qwen4-35b": "qwen4-35b",
+  "125b": "qwen4-125b",
+  "qwen4-125b": "qwen4-125b",
+  qwen4: "qwen4-125b",
+  "flash-next": "qwen4-125b",
+  muse: "muse",
+  gemma4: "gemma4",
+};
+
+const PROFILE_CATALOG = [
+  { target: "strata", backend: "Strata (local GPU)", opencode: "strata/qwen4-35b-a3b-ud-q4_k_xl", desc: "Qwen4 35B-A3B Q4 + DFlash2 + Vision (327K ctx)" },
+  { target: "35b", backend: "Colab (on-demand)", opencode: "colab/qwen4-35b-a3b-ultra", desc: "Qwen4 35B-A3B Basalt NVFP4/MXFP8 + DFlash2 (1M ctx)" },
+  { target: "125b", backend: "Colab (on-demand)", opencode: "colab/qwen4-flash-next-a6b", desc: "Qwen3.8 Flash-Next 125B-A6B llama.cpp + Vision" },
+  { target: "muse", backend: "Colab (on-demand)", opencode: "colab/muse-glimmer-1.5-30b-uncensored", desc: "Muse Glimmer 1.5 30B Basalt NVFP4 (requires G4)" },
+  { target: "gemma4", backend: "Colab (on-demand)", opencode: "colab/gemma-4-31b-heretic", desc: "Gemma 4 31B Heretic + DFlash" },
+];
+
+interface ResolvedConfig {
+  colabUrl: string;
+  strataUrl: string;
+  strataApiKey: string;
+  strataSsh: string;
+  strataDir: string;
+}
+
+function stripV1(url: string): string {
+  return url.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+}
+
+function loadConfig(): ResolvedConfig {
+  const cfgPath =
+    process.env.OPENCODE_CONFIG || join(homedir(), ".config", "opencode", "opencode.json");
+
+  let opencode: any = null;
+  if (existsSync(cfgPath)) {
+    try {
+      opencode = JSON.parse(readFileSync(cfgPath, "utf8"));
+    } catch {
+      opencode = null;
+    }
+  }
+
+  const colabRaw =
+    process.env.LLM_COLAB_URL ||
+    process.env.COLAB_PROXY_URL ||
+    opencode?.providers?.colab?.settings?.baseURL ||
+    "";
+
+  const strataRaw =
+    process.env.LLM_STRATA_URL ||
+    opencode?.providers?.strata?.settings?.baseURL ||
+    "";
+
+  const strataApiKey =
+    process.env.LLM_STRATA_API_KEY ||
+    process.env.STRATA_API_KEY ||
+    opencode?.providers?.strata?.settings?.apiKey ||
+    "";
+
+  const strataSsh = process.env.LLM_STRATA_SSH || "desktop-866q781";
+  const strataDir = process.env.LLM_STRATA_DIR || "H:\\Strata";
+
+  return {
+    colabUrl: colabRaw ? stripV1(String(colabRaw)) : "",
+    strataUrl: strataRaw ? stripV1(String(strataRaw)) : "",
+    strataApiKey: String(strataApiKey || ""),
+    strataSsh,
+    strataDir,
+  };
+}
+
+function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+  }
+  return m > 0 ? `${m}m ${rem}s` : `${rem}s`;
+}
+
+function requireColabUrl(cfg: ResolvedConfig): string {
+  if (!cfg.colabUrl) {
+    console.error(
+      "Error: Colab proxy URL not configured. Set LLM_COLAB_URL or providers.colab.settings.baseURL in ~/.config/opencode/opencode.json",
+    );
+    process.exit(1);
+  }
+  return cfg.colabUrl;
+}
+
+// ---------------------------------------------------------------------------
+// Strata backend (local Windows PowerShell or SSH to desktop-866q781)
+// ---------------------------------------------------------------------------
+
+interface StrataStatus {
+  configured: boolean;
+  online: boolean;
+  models: string[];
+  error?: string;
+}
+
+async function checkStrataStatus(cfg: ResolvedConfig): Promise<StrataStatus> {
+  if (!cfg.strataUrl) {
+    return { configured: false, online: false, models: [], error: "not configured" };
+  }
+  const headers: Record<string, string> = {};
+  if (cfg.strataApiKey) {
+    headers.Authorization = `Bearer ${cfg.strataApiKey}`;
+  }
+  try {
+    const res = await fetch(`${cfg.strataUrl}/v1/models`, {
+      headers,
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) {
+      return { configured: true, online: false, models: [], error: `HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as { data?: Array<{ id?: string }> };
+    const models = (data.data ?? []).map((m) => String(m.id || "")).filter(Boolean);
+    return { configured: true, online: true, models };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { configured: true, online: false, models: [], error: msg };
+  }
+}
+
+function isLocalStrataHost(cfg: ResolvedConfig): boolean {
+  return IS_WIN && existsSync(`${cfg.strataDir}\\start-qwen4.ps1`);
+}
+
+async function runStrataPowerShell(cfg: ResolvedConfig, psCommand: string): Promise<number> {
+  let cmd: string[];
+  if (isLocalStrataHost(cfg)) {
+    const pwsh = Bun.which("pwsh") || Bun.which("powershell.exe") || "powershell.exe";
+    cmd = [pwsh, "-NoProfile", "-Command", psCommand];
+  } else {
+    const sshBin = IS_WIN ? Bun.which("ssh.exe") || "ssh" : Bun.which("ssh") || "ssh";
+    cmd = [sshBin, "-o", "ConnectTimeout=8", cfg.strataSsh, psCommand];
+  }
+
+  const proc = Bun.spawn(cmd, {
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  return await proc.exited;
+}
+
+// ---------------------------------------------------------------------------
+// Colab backend (Tailscale HTTP Control API)
+// ---------------------------------------------------------------------------
+
+interface ColabStatusResult {
+  configured: boolean;
+  reachable: boolean;
+  status?: any;
+  runtimes?: any[];
+  usage?: string;
+  error?: string;
+}
+
+async function checkColabStatus(cfg: ResolvedConfig): Promise<ColabStatusResult> {
+  if (!cfg.colabUrl) {
+    return { configured: false, reachable: false, error: "not configured" };
+  }
+  try {
+    const res = await fetch(`${cfg.colabUrl}/_colab/usage`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = (await res.json()) as any;
+    if (res.ok && data?.status) {
+      return {
+        configured: true,
+        reachable: true,
+        status: data.status,
+        runtimes: Array.isArray(data.runtimes) ? data.runtimes : [],
+        usage: typeof data.usage === "string" ? data.usage : "",
+      };
+    }
+  } catch {
+    // fallback to /_colab/status
+  }
+
+  try {
+    const res = await fetch(`${cfg.colabUrl}/_colab/status`, {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) {
+      return { configured: true, reachable: false, error: `HTTP ${res.status}` };
+    }
+    return { configured: true, reachable: true, status: await res.json() };
+  } catch (err) {
+    return {
+      configured: true,
+      reachable: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function startColab(cfg: ResolvedConfig, profile: string, extraArgs: string[]): Promise<number> {
+  const baseUrl = requireColabUrl(cfg);
+  const res = await fetch(`${baseUrl}/_colab/up`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ profile, args: extraArgs }),
+  });
+
+  if (res.status === 409) {
+    const err = (await res.json().catch(() => ({}))) as any;
+    console.error(`${C.yellow}${err?.error || "Deploy already in progress."}${C.reset}`);
+    console.error(`Run: llm logs colab -f`);
+    return 1;
+  }
+
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => "");
+    console.error(`${C.red}Colab start failed (HTTP ${res.status}): ${text}${C.reset}`);
+    return 1;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let finalResult: { ok: boolean; error?: string; status?: any; already_running?: boolean } | null =
+    null;
+
+  const processLine = (line: string) => {
+    if (line.startsWith("__COLAB_RESULT__:")) {
+      try {
+        finalResult = JSON.parse(line.slice("__COLAB_RESULT__:".length));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    console.log(line);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() ?? "";
+    for (const line of lines) processLine(line);
+  }
+  if (buf.length > 0) processLine(buf);
+
+  if (finalResult && !finalResult.ok) {
+    console.error(`${C.red}Deploy failed: ${finalResult.error || "unknown error"}${C.reset}`);
+    return 1;
+  }
+  return 0;
+}
+
+async function stopColab(cfg: ResolvedConfig, session?: string): Promise<number> {
+  const baseUrl = requireColabUrl(cfg);
+  const res = await fetch(`${baseUrl}/_colab/down`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(session ? { session } : {}),
+  });
+  const data = (await res.json().catch(() => null)) as any;
+  if (!res.ok || !data?.ok) {
+    console.error(`${C.red}Colab stop failed: ${data?.error || `HTTP ${res.status}`}${C.reset}`);
+    return 1;
+  }
+  console.log(`${C.green}Colab stopped -> state=${data.status?.state ?? "idle"}${C.reset}`);
+  if (data.usage) {
+    const bal = String(data.usage)
+      .split(/\r?\n/)
+      .find((l) => /balance/i.test(l));
+    if (bal) console.log(`  ${C.dim}${bal.trim()}${C.reset}`);
+  }
+  return 0;
+}
+
+async function logsColab(cfg: ResolvedConfig, tail: number, follow: boolean): Promise<number> {
+  const baseUrl = requireColabUrl(cfg);
+  const res = await fetch(`${baseUrl}/_colab/logs?tail=${tail}&follow=${follow ? "1" : "0"}`);
+  if (!res.ok || !res.body) {
+    console.error(`${C.red}Failed to fetch Colab logs (HTTP ${res.status})${C.reset}`);
+    return 1;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    process.stdout.write(decoder.decode(value, { stream: true }));
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands
+// ---------------------------------------------------------------------------
+
+async function cmdStatus(cfg: ResolvedConfig): Promise<number> {
+  const [strata, colab] = await Promise.all([checkStrataStatus(cfg), checkColabStatus(cfg)]);
+
+  // Strata section
+  const strataLabel = `${C.bold}Strata${C.reset} ${C.dim}(${cfg.strataUrl || "unconfigured"})${C.reset}`;
+  if (!strata.configured) {
+    console.log(`${strataLabel}: ${C.dim}not configured${C.reset}`);
+  } else if (strata.online) {
+    console.log(`${strataLabel}: ${C.green}ONLINE${C.reset}`);
+    if (strata.models.length > 0) {
+      console.log(`  Model:    ${strata.models.map((m) => `strata/${m}`).join(", ")}`);
+    }
+  } else {
+    console.log(`${strataLabel}: ${C.dim}offline${C.reset}`);
+  }
+
+  console.log("");
+
+  // Colab section
+  const colabLabel = `${C.bold}Colab${C.reset}  ${C.dim}(${cfg.colabUrl || "unconfigured"})${C.reset}`;
+  if (!colab.configured) {
+    console.log(`${colabLabel}: ${C.dim}not configured${C.reset}`);
+  } else if (!colab.reachable) {
+    console.log(`${colabLabel}: ${C.red}UNREACHABLE${C.reset} (${colab.error})`);
+  } else {
+    const s = colab.status || {};
+    const stateStr = String(s.state || "unknown");
+    const color =
+      stateStr === "running" ? C.green : stateStr === "starting" ? C.yellow : C.dim;
+    console.log(`${colabLabel}: ${color}${stateStr.toUpperCase()}${C.reset}`);
+    if (stateStr === "starting" && s.starting_profile) {
+      console.log(`  Starting: ${s.starting_profile}  ${C.dim}(run: llm logs colab -f)${C.reset}`);
+    }
+    if (stateStr === "running") {
+      console.log(`  Model:    colab/${s.model} ${C.dim}(${s.engine || "server"}, ${s.quant || "?"})${C.reset}`);
+      if (s.gpu) {
+        console.log(`  GPU:      ${s.gpu} (${s.vram_mib ?? "?"} MiB, slots=${s.slots ?? "?"})`);
+      }
+      console.log(
+        `  Tunnel:   ${s.ssh_alive ? `${C.green}up${C.reset}` : `${C.red}down${C.reset}`} (restarts=${s.ssh_restarts ?? 0}) | in_flight=${s.in_flight ?? 0}, reqs=${s.total_requests ?? 0}`,
+      );
+      console.log(
+        `  Idle:     ${formatDuration(s.idle_seconds ?? 0)} / ${formatDuration(s.idle_timeout_seconds ?? 0)} (auto-stop in ${formatDuration(s.remaining_seconds ?? 0)})`,
+      );
+    }
+    if (s.last_error) {
+      console.log(`  Error:    ${C.red}${s.last_error}${C.reset}`);
+    }
+    if (Array.isArray(colab.runtimes) && colab.runtimes.length > 0) {
+      const rts = colab.runtimes
+        .map((rt: any) => `${rt.runtimeSpec?.accelerator || "?"}/${rt.runtimeSpec?.shape || "?"}`)
+        .join(", ");
+      console.log(`  Runtimes: ${rts}`);
+    }
+    if (colab.usage) {
+      const balLine = colab.usage
+        .split(/\r?\n/)
+        .find((l) => /balance/i.test(l));
+      const rateLine = colab.usage
+        .split(/\r?\n/)
+        .find((l) => /usage rate/i.test(l));
+      if (balLine) {
+        console.log(
+          `  CCU:      ${balLine.replace(/^.*balance:\s*/i, "").trim()}` +
+            (rateLine ? ` ${C.dim}(${rateLine.trim()})${C.reset}` : ""),
+        );
+      }
+    }
+  }
+
+  return 0;
+}
+
+async function cmdStart(cfg: ResolvedConfig, args: string[]): Promise<number> {
+  if (args.length === 0) {
+    console.error("Usage: llm start <strata|35b|125b|muse|gemma4|colab> [extra flags...]");
+    console.error("Run 'llm ls' to see available models.");
+    return 2;
+  }
+
+  const first = args[0]!.toLowerCase();
+  const rest = args.slice(1);
+
+  if (first === "strata" || first === "local") {
+    console.log(`${C.cyan}Starting Strata on ${isLocalStrataHost(cfg) ? "localhost" : cfg.strataSsh}...${C.reset}`);
+    return await runStrataPowerShell(cfg, `& '${cfg.strataDir}\\start-qwen4.ps1'`);
+  }
+
+  if (first === "colab") {
+    const maybeProfile = rest[0] && !rest[0].startsWith("-") ? rest[0].toLowerCase() : "35b";
+    const extra = rest[0] && !rest[0].startsWith("-") ? rest.slice(1) : rest;
+    const resolved = COLAB_PROFILE_ALIASES[maybeProfile];
+    if (!resolved) {
+      console.error(`Unknown Colab profile '${maybeProfile}'. Expected: 35b, 125b, muse, gemma4`);
+      return 2;
+    }
+    return await startColab(cfg, resolved, extra);
+  }
+
+  const resolved = COLAB_PROFILE_ALIASES[first];
+  if (resolved) {
+    return await startColab(cfg, resolved, rest);
+  }
+
+  console.error(`Unknown target '${args[0]}'. Expected: strata, 35b, 125b, muse, gemma4, colab`);
+  return 2;
+}
+
+async function cmdStop(cfg: ResolvedConfig, args: string[]): Promise<number> {
+  const target = (args[0] || "all").toLowerCase();
+
+  if (target === "strata" || target === "local") {
+    return await runStrataPowerShell(cfg, `& '${cfg.strataDir}\\stop-qwen4.ps1'`);
+  }
+
+  if (target === "colab") {
+    return await stopColab(cfg, args[1]);
+  }
+
+  if (target === "all") {
+    const [strata, colab] = await Promise.all([checkStrataStatus(cfg), checkColabStatus(cfg)]);
+    let stoppedAny = false;
+    let exitCode = 0;
+
+    if (strata.online) {
+      stoppedAny = true;
+      console.log(`${C.cyan}Stopping Strata...${C.reset}`);
+      const code = await runStrataPowerShell(cfg, `& '${cfg.strataDir}\\stop-qwen4.ps1'`);
+      if (code !== 0) exitCode = code;
+    }
+
+    const colabActive =
+      colab.reachable &&
+      (colab.status?.state === "running" ||
+        colab.status?.state === "starting" ||
+        (colab.runtimes && colab.runtimes.length > 0));
+
+    if (colabActive) {
+      stoppedAny = true;
+      console.log(`${C.cyan}Stopping Colab...${C.reset}`);
+      const code = await stopColab(cfg);
+      if (code !== 0) exitCode = code;
+    }
+
+    if (!stoppedAny) {
+      console.log(`${C.dim}Nothing running (Strata offline, Colab idle).${C.reset}`);
+    }
+    return exitCode;
+  }
+
+  console.error(`Unknown target '${target}'. Expected: strata, colab, all`);
+  return 2;
+}
+
+async function cmdLogs(cfg: ResolvedConfig, args: string[]): Promise<number> {
+  let target = "colab";
+  let follow = false;
+  let tail = 80;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-f" || a === "--follow") {
+      follow = true;
+    } else if (a === "-n" || a === "--tail") {
+      tail = Number(args[++i] || "80");
+    } else if (a === "colab" || a === "strata" || a === "local") {
+      target = a === "local" ? "strata" : a;
+    } else {
+      console.error(`Unknown logs option: ${a}`);
+      return 2;
+    }
+  }
+
+  if (target === "strata") {
+    const waitFlag = follow ? " -Wait" : "";
+    return await runStrataPowerShell(
+      cfg,
+      `Get-Content '${cfg.strataDir}\\last-start.log' -Tail ${tail}${waitFlag}`,
+    );
+  }
+
+  return await logsColab(cfg, tail, follow);
+}
+
+async function cmdReconnect(cfg: ResolvedConfig): Promise<number> {
+  const baseUrl = requireColabUrl(cfg);
+  const res = await fetch(`${baseUrl}/_colab/reconnect`, { method: "POST" });
+  const data = (await res.json().catch(() => null)) as any;
+  if (!res.ok || !data?.ok) {
+    console.error(`${C.red}Reconnect failed: ${data?.error || `HTTP ${res.status}`}${C.reset}`);
+    return 1;
+  }
+  console.log(`${C.green}Colab SSH tunnel reconnected${C.reset} (restarts=${data.status?.ssh_restarts ?? "?"})`);
+  return 0;
+}
+
+function cmdList(cfg: ResolvedConfig): number {
+  console.log(`${C.bold}Available LLM targets:${C.reset}\n`);
+  for (const p of PROFILE_CATALOG) {
+    console.log(
+      `  ${C.cyan}${p.target.padEnd(8)}${C.reset} ${p.opencode.padEnd(36)} ${C.dim}${p.desc}${C.reset}`,
+    );
+  }
+  console.log("");
+  console.log(`${C.bold}Resolved endpoints:${C.reset}`);
+  console.log(`  Strata: ${cfg.strataUrl || "(not configured)"}  ${C.dim}(ssh=${cfg.strataSsh})${C.reset}`);
+  console.log(`  Colab:  ${cfg.colabUrl || "(not configured)"}`);
+  return 0;
+}
+
+function printHelp(): void {
+  console.log(`${C.bold}llm${C.reset} — unified controller for local Strata & Colab GPU proxy
+
+${C.bold}Usage:${C.reset}
+  llm [status]                          Show Strata + Colab status, GPU & CCU balance
+  llm start strata                      Start local Strata on desktop-866q781
+  llm start <35b|125b|muse|gemma4>      Start/switch Colab model (extra flags forwarded)
+  llm start colab [profile] [flags]     Start Colab model (default: 35b)
+  llm stop [strata|colab|all]           Stop target (default: stop all running)
+  llm logs [colab|strata] [-f] [-n N]   View or follow logs (default: colab)
+  llm reconnect                         Reconnect Colab SSH tunnel
+  llm ls                                List targets, OpenCode IDs & endpoints
+
+${C.bold}Examples:${C.reset}
+  llm                                   Check everything
+  llm start strata                      Boot local RTX 5070 Qwen4-35B
+  llm start 35b --gpu G4                Boot Colab Qwen4-35B Basalt on G4
+  llm start 125b --idle-min 60          Boot Colab Qwen4-125B with 60m idle timeout
+  llm stop                              Shut down whatever is currently running
+  llm logs -f                           Follow Colab deploy/daemon logs
+
+${C.bold}Config discovery:${C.reset}
+  Reads providers.strata and providers.colab from ~/.config/opencode/opencode.json.
+  Overrides: LLM_COLAB_URL, LLM_STRATA_URL, LLM_STRATA_API_KEY, LLM_STRATA_SSH, LLM_STRATA_DIR.
+`);
+}
+
+async function main(): Promise<void> {
+  const argv = Bun.argv.slice(2);
+  const sub = (argv[0] || "status").toLowerCase();
+  const rest = argv.slice(1);
+
+  if (sub === "-h" || sub === "--help" || sub === "help") {
+    printHelp();
+    return;
+  }
+
+  const cfg = loadConfig();
+  let code = 0;
+
+  switch (sub) {
+    case "status":
+    case "st":
+      code = await cmdStatus(cfg);
+      break;
+    case "start":
+    case "up":
+      code = await cmdStart(cfg, rest);
+      break;
+    case "stop":
+    case "down":
+      code = await cmdStop(cfg, rest);
+      break;
+    case "logs":
+    case "log":
+      code = await cmdLogs(cfg, rest);
+      break;
+    case "reconnect":
+      code = await cmdReconnect(cfg);
+      break;
+    case "ls":
+    case "list":
+    case "models":
+      code = cmdList(cfg);
+      break;
+    default:
+      console.error(`Unknown command '${sub}'. Run 'llm --help'.`);
+      code = 2;
+  }
+
+  process.exit(code);
+}
+
+main().catch((err) => {
+  console.error(`${C.red}llm error: ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+  process.exit(1);
+});
