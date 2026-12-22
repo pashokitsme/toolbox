@@ -448,7 +448,23 @@ async function httpGetBytesOnce(url: string): Promise<Uint8Array> {
     return new Uint8Array(res.stdoutBuf);
   }
 
-  const res = await fetch(url);
+  const doFetch = (insecure: boolean) =>
+    fetch(
+      url,
+      insecure ? ({ tls: { rejectUnauthorized: false } } as RequestInit) : undefined,
+    );
+
+  let res: Response;
+  try {
+    res = await doFetch(CURL_INSECURE);
+  } catch (err) {
+    if (!CURL_INSECURE && isHomeDomain(url)) {
+      CURL_INSECURE = true;
+      res = await doFetch(true);
+    } else {
+      throw err;
+    }
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${url}`);
   }
