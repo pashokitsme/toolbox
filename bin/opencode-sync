@@ -98,6 +98,7 @@ interface Options {
   remoteDir: string;
   dryRun: boolean;
   force: boolean;
+  insecure: boolean;
 }
 
 interface ReaDetection {
@@ -286,6 +287,7 @@ function parseArgs(argv: string[]): Options {
     ),
     dryRun: false,
     force: false,
+    insecure: /^(1|true|yes)$/i.test(process.env.OPENCODE_SYNC_INSECURE || ""),
   };
 
   let commandSet = false;
@@ -305,6 +307,11 @@ function parseArgs(argv: string[]): Options {
     if (raw === "-h" || raw === "--help") {
       opts.command = "help";
       return opts;
+    }
+
+    if (raw === "-k" || raw === "--insecure") {
+      opts.insecure = true;
+      continue;
     }
 
     if (raw.startsWith("--")) {
@@ -383,6 +390,16 @@ function findCurl(): string | null {
 }
 
 const CURL_BIN = findCurl();
+let CURL_INSECURE = false;
+
+function isHomeDomain(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === "home" || h.endsWith(".home");
+  } catch {
+    return false;
+  }
+}
 
 function buildRemoteUrl(baseUrl: string, relPath: string): string {
   const encoded = relPath
@@ -394,8 +411,8 @@ function buildRemoteUrl(baseUrl: string, relPath: string): string {
 
 async function httpGetBytesOnce(url: string): Promise<Uint8Array> {
   if (CURL_BIN) {
-    const proc = Bun.spawn(
-      [
+    const runCurl = async (insecure: boolean) => {
+      const args = [
         CURL_BIN,
         "--fail",
         "--silent",
@@ -405,23 +422,30 @@ async function httpGetBytesOnce(url: string): Promise<Uint8Array> {
         "10",
         "--max-time",
         "60",
-        url,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
+      ];
+      if (insecure) args.push("-k");
+      args.push(url);
+      const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+      const [stdoutBuf, stderrText, exitCode] = await Promise.all([
+        new Response(proc.stdout).arrayBuffer(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdoutBuf, stderrText, exitCode };
+    };
 
-    const [stdoutBuf, stderrText, exitCode] = await Promise.all([
-      new Response(proc.stdout).arrayBuffer(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    let res = await runCurl(CURL_INSECURE);
+    if (res.exitCode === 60 && !CURL_INSECURE && isHomeDomain(url)) {
+      CURL_INSECURE = true;
+      res = await runCurl(true);
+    }
 
-    if (exitCode !== 0) {
+    if (res.exitCode !== 0) {
       throw new Error(
-        `curl failed (${exitCode}) for ${url}: ${stderrText.trim() || "unknown error"}`,
+        `curl failed (${res.exitCode}) for ${url}: ${res.stderrText.trim() || "unknown error"}`,
       );
     }
-    return new Uint8Array(stdoutBuf);
+    return new Uint8Array(res.stdoutBuf);
   }
 
   const res = await fetch(url);
@@ -473,6 +497,7 @@ async function httpDownloadBatch(
           "--max-time",
           "120",
         ];
+        if (CURL_INSECURE) args.push("-k");
         const fileMap: Array<{ relPath: string; tmpPath: string }> = [];
         for (let i = 0; i < chunk.length; i++) {
           const relPath = chunk[i]!;
@@ -1543,6 +1568,7 @@ async function cmdRender(opts: Options): Promise<void> {
 
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
+  CURL_INSECURE = opts.insecure;
   switch (opts.command) {
     case "help":
       printHelp();
