@@ -1360,12 +1360,38 @@ async function cmdPush(opts: Options): Promise<void> {
     }
     writeFileSync(join(stagingDir, MANIFEST_FILE), manifestJson, { mode: 0o644 });
 
-    // Also publish standalone runner at <url>/sync.ts so any machine in the LAN/Tailscale
-    // can run `curl -fsSL https://files.home/opencode/sync.ts | bun run -` without cloning toolbox.
+    // Also publish standalone runners at <url>/sync.ts and <url>/sync.ps1 so any machine
+    // in the LAN/Tailscale can sync without cloning toolbox.
     const selfPath = Bun.main;
     if (selfPath && selfPath !== "-" && existsSync(selfPath)) {
       writeFileSync(join(stagingDir, "sync.ts"), readFileSync(selfPath), { mode: 0o644 });
     }
+    const syncPs1 = [
+      "$ErrorActionPreference = 'Stop'",
+      "$baseUrl = 'https://files.home/opencode'",
+      "if ($PSVersionTable.PSVersion.Major -lt 7) {",
+      "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+      "  [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }",
+      "}",
+      "if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {",
+      "  Write-Host 'Installing Bun...' -ForegroundColor Cyan",
+      "  irm https://bun.sh/install.ps1 | iex",
+      "  $env:Path = \"$env:USERPROFILE\\.bun\\bin;$env:Path\"",
+      "}",
+      "$tmp = Join-Path $env:TEMP 'opencode-sync.ts'",
+      "if ($PSVersionTable.PSVersion.Major -ge 7) {",
+      "  Invoke-WebRequest -SkipCertificateCheck -Uri \"$baseUrl/sync.ts\" -OutFile $tmp",
+      "} else {",
+      "  Invoke-WebRequest -UseBasicParsing -Uri \"$baseUrl/sync.ts\" -OutFile $tmp",
+      "}",
+      "try {",
+      "  & bun $tmp -k",
+      "} finally {",
+      "  Remove-Item $tmp -ErrorAction SilentlyContinue",
+      "}",
+      "",
+    ].join("\r\n");
+    writeFileSync(join(stagingDir, "sync.ps1"), syncPs1, { mode: 0o644 });
 
     // Create gzipped tar archive in memory (COPYFILE_DISABLE=1 suppresses macOS ._* files)
     const tarProc = Bun.spawn([tarBin, "-czf", "-", "-C", stagingDir, "."], {
