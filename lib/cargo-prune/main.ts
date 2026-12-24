@@ -689,7 +689,10 @@ async function runWrap(rawArgs: string[]): Promise<number> {
 		return 127;
 	}
 
-	const disabled = process.env.CARGO_PRUNE_DISABLE === "1" || process.env.CARGO_PRUNE_NESTED === "1";
+	const disabled =
+		process.platform === "win32" ||
+		process.env.CARGO_PRUNE_DISABLE === "1" ||
+		process.env.CARGO_PRUNE_NESTED === "1";
 	const parsed = disabled ? null : parseCargoArgs(cargoArgs);
 	const shouldPrune = parsed !== null && BUILD_SUBCOMMANDS.has(parsed.subcmd);
 
@@ -752,6 +755,11 @@ async function main(): Promise<number> {
 	const argv = process.argv.slice(2);
 	if (argv[0] === "wrap") {
 		return runWrap(argv.slice(1));
+	}
+
+	if (process.platform === "win32") {
+		console.error("cargo-prune: macOS/Linux only (not supported on Windows)");
+		return 1;
 	}
 
 	let root: string | null = null;

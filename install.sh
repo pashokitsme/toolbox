@@ -270,6 +270,14 @@ link_tree() { # link_tree <source dir> <destination dir> <what left behind means
 		if [ "$src" = "$REPO/bin" ] && ! want_bin "$name"; then
 			continue
 		fi
+		if [ "$src" = "$REPO/bin" ] && [ "$name" = cargo-prune ]; then
+			case "$(uname -s)" in
+			MINGW*|MSYS*|CYGWIN*)
+				say "  skip     cargo-prune (macOS/Linux only)"
+				continue
+				;;
+			esac
+		fi
 		link_one "$target" "$dst" "$name"
 	done
 
