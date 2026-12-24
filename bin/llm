@@ -868,9 +868,9 @@ async function startColab(
 
       inRemoteDeploy = true;
       const res = await startColabOnce(baseUrl, profile, extraArgs, verbose, controller.signal);
-      inRemoteDeploy = false;
 
       if (controller.signal.aborted) break;
+      inRemoteDeploy = false;
       if (res.code === 0) return 0;
 
       if (attempt >= maxAttempts) {
