@@ -163,6 +163,7 @@ typeset -U path
 (( $+commands[rg] )) && alias grep="rg"
 (( $+commands[lazygit] )) && alias lg="lazygit"
 (( $+commands[bun] )) && alias npm="bun"
+(( $+commands[cargo-prune] )) && (( $+commands[cargo] )) && alias cargo="cargo-prune wrap --"
 alias cls="clear"
 alias clear="clear && printf '\033[3J'"
 alias rmf="rm -rf"
