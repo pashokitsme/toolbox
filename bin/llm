@@ -920,17 +920,75 @@ async function cmdStatus(cfg: ResolvedConfig): Promise<number> {
   return 0;
 }
 
+function printStartColabHelp(): void {
+  console.log(`${C.bold}llm start colab${C.reset} — start or hot-switch a model on Google Colab (via gcp-us daemon)
+
+${C.bold}Usage:${C.reset}
+  llm start colab --model <name> [options]
+
+${C.bold}Models (--model / -m):${C.reset}
+  qwen4-35b    ${C.dim}(default; aliases: qwen4, 35b)${C.reset}   Qwen4 35B-A3B Basalt NVFP4/MXFP8 + DFlash2
+  qwen4-125b   ${C.dim}(aliases: 125b, flash-next)${C.reset}      Qwen3.8 Flash-Next 125B-A6B llama.cpp + Vision
+  muse         ${C.dim}(alias: muse-glimmer)${C.reset}            Muse Glimmer 1.5 30B Basalt NVFP4 (requires G4)
+  gemma4       ${C.dim}                                ${C.reset} Gemma 4 31B Heretic + DFlash
+
+${C.bold}Retry & Output:${C.reset}
+  --retry [N]          Retry on NO_RUNTIMES/transient errors (omit N or 0 = infinite)
+  --retry-delay <S>    Seconds between retries (default: 15)
+  -v, --verbose        Show raw unfiltered daemon/script output
+
+${C.bold}Colab / Model Options (forwarded to deploy script):${C.reset}
+  --gpu <auto|G4|A100|H100|L4>    GPU tier (default: auto -> G4, A100, H100)
+  --quant <auto|TIER>             Quantization (35b: MXFP8/NVFP4-Q8PLE/NVFP4; 125b: IQ3_S/IQ2_XS)
+  --ctx <auto|N>                  Unified KV cache pool tokens
+  --slots <N>                     Parallel agent slots
+  --idle-min <N>                  Auto-stop GPU VM after N idle minutes (default: 30)
+  --no-spec / --spec              Toggle speculative decoding
+  --no-vision                     Disable Vision encoder
+  --session <NAME>                Colab session name (default: gpu, reuses active VM)
+
+${C.bold}Examples:${C.reset}
+  llm start colab --model qwen4-35b --gpu G4 --retry
+  llm start colab --model qwen4-125b --idle-min 60
+  llm start colab --model muse --gpu G4 --retry 20 --retry-delay 20
+`);
+}
+
+function printStartStrataHelp(): void {
+  console.log(`${C.bold}llm start strata${C.reset} — start local Strata server on desktop-866q781
+
+${C.bold}Usage:${C.reset}
+  llm start strata [--model qwen4]
+
+${C.bold}Models:${C.reset}
+  qwen4  ${C.dim}(default; aliases: 35b, qwen4-35b)${C.reset}  strata/qwen4-35b-a3b-ud-q4_k_xl (RTX 5070)
+`);
+}
+
 async function cmdStart(cfg: ResolvedConfig, args: string[]): Promise<number> {
-  if (args.length === 0) {
-    console.error("Usage:");
-    console.error("  llm start strata [--model qwen4]");
-    console.error("  llm start colab --model <qwen4-35b|qwen4-125b|muse|gemma4> [extra flags...]");
-    console.error("Run 'llm ls' to see available models.");
-    return 2;
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
+    console.log(`${C.bold}Usage:${C.reset}
+  llm start strata [--model qwen4]
+  llm start colab --model <qwen4-35b|qwen4-125b|muse|gemma4> [--retry [N]] [options...]
+
+Run ${C.cyan}llm start colab -h${C.reset} or ${C.cyan}llm start strata -h${C.reset} for backend options.`);
+    return args.length === 0 ? 2 : 0;
   }
 
   const backend = args[0]!.toLowerCase();
-  const parsed = extractStartFlags(args.slice(1));
+  const restArgs = args.slice(1);
+  if (restArgs.includes("-h") || restArgs.includes("--help")) {
+    if (backend === "colab") {
+      printStartColabHelp();
+      return 0;
+    }
+    if (backend === "strata") {
+      printStartStrataHelp();
+      return 0;
+    }
+  }
+
+  const parsed = extractStartFlags(restArgs);
   if (parsed.error) {
     console.error(`Error: ${parsed.error}`);
     return 2;
@@ -975,6 +1033,10 @@ async function cmdStart(cfg: ResolvedConfig, args: string[]): Promise<number> {
 }
 
 async function cmdStop(cfg: ResolvedConfig, args: string[]): Promise<number> {
+  if (args.includes("-h") || args.includes("--help")) {
+    console.log(`${C.bold}Usage:${C.reset} llm stop [strata|colab|all]   ${C.dim}(default: stop everything running)${C.reset}`);
+    return 0;
+  }
   const target = (args[0] || "all").toLowerCase();
 
   if (target === "strata") {
@@ -1021,6 +1083,10 @@ async function cmdStop(cfg: ResolvedConfig, args: string[]): Promise<number> {
 }
 
 async function cmdLogs(cfg: ResolvedConfig, args: string[]): Promise<number> {
+  if (args.includes("-h") || args.includes("--help")) {
+    console.log(`${C.bold}Usage:${C.reset} llm logs [colab|strata] [-f|--follow] [-n|--tail N] [-v|--verbose]`);
+    return 0;
+  }
   let target = "colab";
   let follow = false;
   let verbose = false;
