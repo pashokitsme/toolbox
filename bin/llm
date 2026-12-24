@@ -29,15 +29,36 @@ const C = {
   reset: USE_COLOR ? "\x1b[0m" : "",
   bold: USE_COLOR ? "\x1b[1m" : "",
   dim: USE_COLOR ? "\x1b[2m" : "",
-  gray: USE_COLOR ? "\x1b[90m" : "",
   green: USE_COLOR ? "\x1b[32m" : "",
   yellow: USE_COLOR ? "\x1b[33m" : "",
   red: USE_COLOR ? "\x1b[31m" : "",
   cyan: USE_COLOR ? "\x1b[36m" : "",
   blue: USE_COLOR ? "\x1b[34m" : "",
   magenta: USE_COLOR ? "\x1b[35m" : "",
-  white: USE_COLOR ? "\x1b[97m" : "",
 };
+
+const COLAB_VALUE_FLAGS = new Set([
+  "--gpu",
+  "--quant",
+  "--ctx",
+  "--slots",
+  "--idle-min",
+  "--draft-max",
+  "--draft-p-min",
+  "--qsa-budget",
+  "--reasoning-budget",
+  "--kv",
+  "--variant",
+  "--session",
+  "--preset",
+]);
+
+const COLAB_BOOL_FLAGS = new Set([
+  "--spec",
+  "--no-spec",
+  "--no-vision",
+  "--no-dflash",
+]);
 
 const STRATA_MODEL_ALIASES: Record<string, { id: string; script: string }> = {
   qwen4: { id: "qwen4", script: "start-qwen4.ps1" },
@@ -227,8 +248,45 @@ function extractStartFlags(args: string[]): StartFlags {
       retryDelaySec = n;
     } else if (a === "--verbose" || a === "-v") {
       verbose = true;
-    } else {
+    } else if (!a.startsWith("-")) {
+      if (model === null) {
+        model = a;
+      } else {
+        return {
+          model,
+          retryMax,
+          retryDelaySec,
+          verbose,
+          rest,
+          error: `Unexpected argument '${a}' (model already set to '${model}')`,
+        };
+      }
+    } else if (a === "--spec") {
+      // --spec can be a bool flag (qwen4) or take a number (muse --spec 16)
       rest.push(a);
+      const next = args[i + 1];
+      if (next && /^\d+$/.test(next)) {
+        rest.push(next);
+        i += 1;
+      }
+    } else if (COLAB_BOOL_FLAGS.has(a)) {
+      rest.push(a);
+    } else if (COLAB_VALUE_FLAGS.has(a)) {
+      const next = args[i + 1];
+      if (!next || (next.startsWith("-") && !/^-\d+$/.test(next))) {
+        return { model, retryMax, retryDelaySec, verbose, rest, error: `Option '${a}' requires a value` };
+      }
+      rest.push(a, next);
+      i += 1;
+    } else {
+      return {
+        model,
+        retryMax,
+        retryDelaySec,
+        verbose,
+        rest,
+        error: `Unknown option '${a}' (run 'llm start colab -h')`,
+      };
     }
   }
 
@@ -483,7 +541,7 @@ function nowLocalTime(): string {
 }
 
 function formatLogRow(time: string | null, tag: string, tagColor: string, message: string, msgColor = ""): string {
-  const tsCol = time ? `${C.gray}${time}${C.reset}` : "        ";
+  const tsCol = time ? `${C.dim}${time}${C.reset}` : "        ";
   const tagCol = `${tagColor}${tag.padEnd(10)}${C.reset}`;
   const msgCol = msgColor ? `${msgColor}${message}${C.reset}` : message;
   return `${tsCol}  ${tagCol} ${msgCol}`;
@@ -502,6 +560,7 @@ function cleanRpcNoise(text: string): string {
 
 interface LogFormatState {
   skipAllCandidatesList: boolean;
+  skipRemoteUsage: boolean;
   sawDeployError: boolean;
 }
 
@@ -516,6 +575,18 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
   if (tsMatch) {
     time = formatLocalTimeFromUtc(tsMatch[1]!);
     rest = tsMatch[2]!;
+    st.skipRemoteUsage = false;
+  }
+
+  // Suppress remote bash usage() dump unless --verbose
+  if (!verbose) {
+    if (/^Usage:\s+start.*\.sh\b/.test(rest)) {
+      st.skipRemoteUsage = true;
+      return null;
+    }
+    if (st.skipRemoteUsage) {
+      return null;
+    }
   }
 
   // Skip duplicated candidate bullet block right after `[colab-api] All candidates failed:` unless verbose
@@ -534,12 +605,12 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
     if (step.startsWith("5/") || /Proxy LIVE/i.test(msg)) {
       return formatLogRow(time, `step ${step}`, `${C.bold}${C.green}`, msg, `${C.bold}${C.green}`);
     }
-    return formatLogRow(time, `step ${step}`, `${C.bold}${C.cyan}`, msg, `${C.bold}${C.white}`);
+    return formatLogRow(time, `step ${step}`, `${C.bold}${C.cyan}`, msg, C.bold);
   }
 
   // Already running fast-path
   if (/is already LIVE on /i.test(rest)) {
-    return formatLogRow(time ?? nowLocalTime(), "ready", `${C.bold}${C.green}`, rest, `${C.green}`);
+    return formatLogRow(time ?? nowLocalTime(), "ready", `${C.bold}${C.green}`, rest, C.green);
   }
 
   // Daemon: Starting profile '...' (collapse ugly internal bash/meta-out/ssh-key unless --verbose)
@@ -548,9 +619,8 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
     const prof = startMatch[1]!;
     const cmdStr = startMatch[2]!;
     if (verbose) {
-      return formatLogRow(time, "daemon", C.gray, rest, C.dim);
+      return formatLogRow(time, "daemon", C.dim, rest, C.dim);
     }
-    // Extract only user-relevant flags (drop --daemon-mode, --meta-out ..., --ssh-key ..., --preset ...)
     const userFlags = cmdStr
       .replace(/^bash\s+\S+\s*/, "")
       .replace(/--daemon-mode\b/g, "")
@@ -560,9 +630,9 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
       .replace(/\s+/g, " ")
       .trim();
     const summary = userFlags
-      ? `starting ${C.bold}${prof}${C.reset}${C.dim} (${userFlags})`
-      : `starting ${C.bold}${prof}${C.reset}`;
-    return formatLogRow(time, "daemon", C.gray, summary, C.dim);
+      ? `${C.dim}starting${C.reset} ${C.bold}${prof}${C.reset} ${C.dim}(${userFlags})${C.reset}`
+      : `${C.dim}starting${C.reset} ${C.bold}${prof}${C.reset}`;
+    return formatLogRow(time, "daemon", C.blue, summary);
   }
 
   // Daemon: Deploy failed / activation error
@@ -587,7 +657,7 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
     if (/Allocated|Reusing active/i.test(msg)) {
       return formatLogRow(time, "colab-api", C.magenta, clean, C.cyan);
     }
-    return formatLogRow(time, "colab-api", C.magenta, clean, C.dim);
+    return formatLogRow(time, "colab-api", C.magenta, clean);
   }
 
   // [ssh] category or SSH tunnel lifecycle
@@ -608,9 +678,9 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
       return formatLogRow(time, "ready", `${C.bold}${C.green}`, `✓ ${msg}`, C.green);
     }
     if (/Downloading|Cached|Freeing/i.test(msg)) {
-      return formatLogRow(time, "download", C.gray, msg, C.dim);
+      return formatLogRow(time, "download", C.cyan, msg, C.dim);
     }
-    return formatLogRow(time, "remote", C.gray, msg, C.dim);
+    return formatLogRow(time, "remote", C.dim, msg, C.dim);
   }
 
   // Indented key-value info lines from start*.sh (`      Allocated: ...`, `      Hardware: ...`)
@@ -622,8 +692,8 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
     return formatLogRow(time, "info", color, `${C.bold}${key}:${C.reset} ${val}`);
   }
 
-  // Explicit Error: lines from bash scripts
-  if (/^Error:/i.test(rest.trim())) {
+  // Explicit Error: / Unknown option: lines from bash scripts
+  if (/^(Error|Unknown option):/i.test(rest.trim())) {
     return formatLogRow(time, "error", `${C.bold}${C.red}`, rest.replace(/^Error:\s*/i, ""), C.red);
   }
 
@@ -632,11 +702,11 @@ function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatStat
     if (/Recovered live|ready on http/i.test(rest)) {
       return formatLogRow(time, "daemon", C.cyan, rest, C.dim);
     }
-    return formatLogRow(time, "daemon", C.gray, rest, C.dim);
+    return formatLogRow(time, "daemon", C.blue, rest, C.dim);
   }
 
-  // Fallback: dimmed raw output (e.g. aria2c / nvidia-smi / uv lines)
-  return formatLogRow(null, "output", C.gray, rest.trim(), C.dim);
+  // Fallback: raw output (e.g. aria2c / nvidia-smi / uv lines)
+  return formatLogRow(null, "output", C.dim, rest.trim(), C.dim);
 }
 
 interface StartAttemptResult {
@@ -657,6 +727,7 @@ async function startColabOnce(
   profile: string,
   extraArgs: string[],
   verbose: boolean,
+  signal: AbortSignal,
 ): Promise<StartAttemptResult> {
   let res: Response;
   try {
@@ -664,8 +735,12 @@ async function startColabOnce(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ profile, args: extraArgs }),
+      signal,
     });
   } catch (err) {
+    if (signal.aborted) {
+      return { code: 130, retryable: false, error: "Canceled" };
+    }
     const msg = err instanceof Error ? err.message : String(err);
     console.error(formatLogRow(nowLocalTime(), "error", `${C.bold}${C.red}`, `Network error: ${msg}`, C.red));
     return { code: 1, retryable: true, error: msg };
@@ -675,7 +750,7 @@ async function startColabOnce(
     const err = (await res.json().catch(() => ({}))) as any;
     const msg = err?.error || "Deploy already in progress.";
     console.error(formatLogRow(nowLocalTime(), "busy", `${C.bold}${C.yellow}`, msg, C.yellow));
-    console.error(formatLogRow(null, "hint", C.gray, "Run: llm logs colab -f", C.dim));
+    console.error(formatLogRow(null, "hint", C.dim, "Run: llm logs colab -f", C.dim));
     return { code: 1, retryable: false, error: msg };
   }
 
@@ -691,7 +766,7 @@ async function startColabOnce(
   let buf = "";
   let finalResult: { ok: boolean; error?: string; status?: any; already_running?: boolean } | null =
     null;
-  const fmtState: LogFormatState = { skipAllCandidatesList: false, sawDeployError: false };
+  const fmtState: LogFormatState = { skipAllCandidatesList: false, skipRemoteUsage: false, sawDeployError: false };
 
   const processLine = (line: string) => {
     if (line.startsWith("__COLAB_RESULT__:")) {
@@ -706,15 +781,23 @@ async function startColabOnce(
     if (formatted !== null) console.log(formatted);
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split(/\r?\n/);
-    buf = lines.pop() ?? "";
-    for (const line of lines) processLine(line);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? "";
+      for (const line of lines) processLine(line);
+    }
+    if (buf.length > 0) processLine(buf);
+  } catch (err) {
+    if (signal.aborted) {
+      reader.cancel().catch(() => {});
+      return { code: 130, retryable: false, error: "Canceled" };
+    }
+    throw err;
   }
-  if (buf.length > 0) processLine(buf);
 
   if (finalResult && !finalResult.ok) {
     const errMsg = finalResult.error || "unknown error";
@@ -724,6 +807,21 @@ async function startColabOnce(
     return { code: 1, retryable: isRetryableDeployError(errMsg), error: errMsg };
   }
   return { code: 0, retryable: false };
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function startColab(
@@ -736,50 +834,96 @@ async function startColab(
 ): Promise<number> {
   const baseUrl = requireColabUrl(cfg);
   const maxAttempts = retryMax === null ? 1 : retryMax === Infinity ? Infinity : retryMax + 1;
+  const controller = new AbortController();
+  let inRemoteDeploy = false;
+  let canceling = false;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (attempt > 1) {
-      const label =
-        maxAttempts === Infinity ? `attempt ${attempt}` : `attempt ${attempt}/${maxAttempts}`;
-      console.log("");
+  const onSigInt = () => {
+    if (canceling) {
+      process.exit(130);
+    }
+    canceling = true;
+    controller.abort();
+  };
+  process.on("SIGINT", onSigInt);
+
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (controller.signal.aborted) break;
+
+      if (attempt > 1) {
+        const label =
+          maxAttempts === Infinity ? `attempt ${attempt}` : `attempt ${attempt}/${maxAttempts}`;
+        console.log("");
+        console.log(
+          formatLogRow(
+            nowLocalTime(),
+            "retry",
+            `${C.bold}${C.cyan}`,
+            `Retrying Colab '${profile}' (${label})`,
+            C.cyan,
+          ),
+        );
+      }
+
+      inRemoteDeploy = true;
+      const res = await startColabOnce(baseUrl, profile, extraArgs, verbose, controller.signal);
+      inRemoteDeploy = false;
+
+      if (controller.signal.aborted) break;
+      if (res.code === 0) return 0;
+
+      if (attempt >= maxAttempts) {
+        return res.code;
+      }
+      if (!res.retryable) {
+        console.error(
+          formatLogRow(null, "retry", C.yellow, "Stopped retrying (non-retryable error)", C.dim),
+        );
+        return res.code;
+      }
+
+      const left =
+        maxAttempts === Infinity
+          ? "infinite retries"
+          : `${maxAttempts - attempt} retries left`;
       console.log(
         formatLogRow(
-          nowLocalTime(),
+          null,
           "retry",
-          `${C.bold}${C.cyan}`,
-          `Retrying Colab '${profile}' (${label})`,
-          C.cyan,
+          `${C.bold}${C.yellow}`,
+          `Waiting ${retryDelaySec}s before next attempt (${left}, Ctrl+C to stop)...`,
+          C.yellow,
         ),
       );
+      await sleepAbortable(retryDelaySec * 1000, controller.signal);
     }
+  } finally {
+    process.off("SIGINT", onSigInt);
+  }
 
-    const res = await startColabOnce(baseUrl, profile, extraArgs, verbose);
-    if (res.code === 0) return 0;
-
-    if (attempt >= maxAttempts) {
-      return res.code;
-    }
-    if (!res.retryable) {
-      console.error(
-        formatLogRow(null, "retry", C.yellow, "Stopped retrying (non-retryable error)", C.dim),
+  if (controller.signal.aborted) {
+    process.stdout.write("\n");
+    if (inRemoteDeploy) {
+      try {
+        await fetch(`${baseUrl}/_colab/cancel`, {
+          method: "POST",
+          signal: AbortSignal.timeout(3000),
+        });
+        console.log(
+          formatLogRow(nowLocalTime(), "cancel", `${C.bold}${C.yellow}`, "Canceled deploy on gcp-us", C.yellow),
+        );
+      } catch {
+        console.log(
+          formatLogRow(nowLocalTime(), "cancel", `${C.bold}${C.yellow}`, "Interrupted (run 'llm stop colab' if deploy is still active)", C.yellow),
+        );
+      }
+    } else {
+      console.log(
+        formatLogRow(nowLocalTime(), "cancel", `${C.bold}${C.yellow}`, "Canceled", C.yellow),
       );
-      return res.code;
     }
-
-    const left =
-      maxAttempts === Infinity
-        ? "infinite retries"
-        : `${maxAttempts - attempt} retries left`;
-    console.log(
-      formatLogRow(
-        null,
-        "retry",
-        `${C.bold}${C.yellow}`,
-        `Waiting ${retryDelaySec}s before next attempt (${left}, Ctrl+C to stop)...`,
-        C.yellow,
-      ),
-    );
-    await Bun.sleep(retryDelaySec * 1000);
+    return 130;
   }
 
   return 1;
@@ -817,7 +961,7 @@ async function logsColab(cfg: ResolvedConfig, tail: number, follow: boolean, ver
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  const fmtState: LogFormatState = { skipAllCandidatesList: false, sawDeployError: false };
+  const fmtState: LogFormatState = { skipAllCandidatesList: false, skipRemoteUsage: false, sawDeployError: false };
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
