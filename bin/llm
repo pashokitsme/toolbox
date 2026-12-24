@@ -21,16 +21,22 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const IS_WIN = process.platform === "win32";
-const IS_TTY = Boolean(process.stdout.isTTY);
+const USE_COLOR =
+  process.env.NO_COLOR === undefined &&
+  (Boolean(process.stdout.isTTY) || process.env.FORCE_COLOR === "1");
 
 const C = {
-  reset: IS_TTY ? "\x1b[0m" : "",
-  bold: IS_TTY ? "\x1b[1m" : "",
-  dim: IS_TTY ? "\x1b[2m" : "",
-  green: IS_TTY ? "\x1b[32m" : "",
-  yellow: IS_TTY ? "\x1b[33m" : "",
-  red: IS_TTY ? "\x1b[31m" : "",
-  cyan: IS_TTY ? "\x1b[36m" : "",
+  reset: USE_COLOR ? "\x1b[0m" : "",
+  bold: USE_COLOR ? "\x1b[1m" : "",
+  dim: USE_COLOR ? "\x1b[2m" : "",
+  gray: USE_COLOR ? "\x1b[90m" : "",
+  green: USE_COLOR ? "\x1b[32m" : "",
+  yellow: USE_COLOR ? "\x1b[33m" : "",
+  red: USE_COLOR ? "\x1b[31m" : "",
+  cyan: USE_COLOR ? "\x1b[36m" : "",
+  blue: USE_COLOR ? "\x1b[34m" : "",
+  magenta: USE_COLOR ? "\x1b[35m" : "",
+  white: USE_COLOR ? "\x1b[97m" : "",
 };
 
 const STRATA_MODEL_ALIASES: Record<string, { id: string; script: string }> = {
@@ -143,37 +149,90 @@ function requireColabUrl(cfg: ResolvedConfig): string {
   return cfg.colabUrl;
 }
 
-function extractModelFlag(args: string[]): { model: string | null; rest: string[]; error?: string } {
+interface StartFlags {
+  model: string | null;
+  retryMax: number | null; // null = no retry, Infinity = infinite, N = up to N retries
+  retryDelaySec: number;
+  verbose: boolean;
+  rest: string[];
+  error?: string;
+}
+
+function extractStartFlags(args: string[]): StartFlags {
   let model: string | null = null;
+  let retryMax: number | null = null;
+  let retryDelaySec = 15;
+  let verbose = false;
   const rest: string[] = [];
+
+  const parsePositiveInt = (raw: string, flag: string): number | null => {
+    if (!/^\d+$/.test(raw)) return null;
+    const n = Number.parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 0) return null;
+    if (flag === "--retry-delay" && n < 1) return null;
+    return n;
+  };
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--model" || a === "-m") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) {
-        return { model: null, rest, error: `Option '${a}' requires a model name` };
+        return { model, retryMax, retryDelaySec, verbose, rest, error: `Option '${a}' requires a model name` };
       }
       model = next;
       i += 1;
     } else if (a.startsWith("--model=")) {
       const val = a.slice("--model=".length);
       if (!val) {
-        return { model: null, rest, error: "Option '--model=' requires a model name" };
+        return { model, retryMax, retryDelaySec, verbose, rest, error: "Option '--model=' requires a model name" };
       }
       model = val;
     } else if (a.startsWith("-m=")) {
       const val = a.slice("-m=".length);
       if (!val) {
-        return { model: null, rest, error: "Option '-m=' requires a model name" };
+        return { model, retryMax, retryDelaySec, verbose, rest, error: "Option '-m=' requires a model name" };
       }
       model = val;
+    } else if (a === "--retry" || a === "-r") {
+      const next = args[i + 1];
+      if (next && /^\d+$/.test(next)) {
+        const n = parsePositiveInt(next, "--retry")!;
+        retryMax = n === 0 ? Infinity : n;
+        i += 1;
+      } else {
+        retryMax = Infinity;
+      }
+    } else if (a.startsWith("--retry=")) {
+      const val = a.slice("--retry=".length);
+      const n = parsePositiveInt(val, "--retry");
+      if (n === null) {
+        return { model, retryMax, retryDelaySec, verbose, rest, error: `Invalid '--retry=${val}' (expected integer >= 0; 0 = infinite)` };
+      }
+      retryMax = n === 0 ? Infinity : n;
+    } else if (a === "--retry-delay") {
+      const next = args[i + 1];
+      const n = next ? parsePositiveInt(next, "--retry-delay") : null;
+      if (n === null) {
+        return { model, retryMax, retryDelaySec, verbose, rest, error: "Option '--retry-delay' requires seconds >= 1" };
+      }
+      retryDelaySec = n;
+      i += 1;
+    } else if (a.startsWith("--retry-delay=")) {
+      const val = a.slice("--retry-delay=".length);
+      const n = parsePositiveInt(val, "--retry-delay");
+      if (n === null) {
+        return { model, retryMax, retryDelaySec, verbose, rest, error: `Invalid '--retry-delay=${val}' (expected seconds >= 1)` };
+      }
+      retryDelaySec = n;
+    } else if (a === "--verbose" || a === "-v") {
+      verbose = true;
     } else {
       rest.push(a);
     }
   }
 
-  return { model, rest };
+  return { model, retryMax, retryDelaySec, verbose, rest };
 }
 
 // ---------------------------------------------------------------------------
@@ -406,25 +465,225 @@ async function checkColabStatus(cfg: ResolvedConfig): Promise<ColabStatusResult>
   }
 }
 
-async function startColab(cfg: ResolvedConfig, profile: string, extraArgs: string[]): Promise<number> {
-  const baseUrl = requireColabUrl(cfg);
-  const res = await fetch(`${baseUrl}/_colab/up`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ profile, args: extraArgs }),
-  });
+// ---------------------------------------------------------------------------
+// Structured log formatter for Colab daemon & deploy stream
+// ---------------------------------------------------------------------------
+
+function formatLocalTimeFromUtc(utcDateTime: string): string {
+  const dt = new Date(utcDateTime.replace(" ", "T") + "Z");
+  if (Number.isNaN(dt.getTime())) return utcDateTime.slice(11, 19);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+function nowLocalTime(): string {
+  const dt = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+function formatLogRow(time: string | null, tag: string, tagColor: string, message: string, msgColor = ""): string {
+  const tsCol = time ? `${C.gray}${time}${C.reset}` : "        ";
+  const tagCol = `${tagColor}${tag.padEnd(10)}${C.reset}`;
+  const msgCol = msgColor ? `${msgColor}${message}${C.reset}` : message;
+  return `${tsCol}  ${tagCol} ${msgCol}`;
+}
+
+function cleanRpcNoise(text: string): string {
+  // Replace bulky Google RPC ErrorInfo JSON array with compact "(REASON)"
+  const reasonMatch = text.match(/"reason"\s*:\s*"([A-Z0-9_]+)"/);
+  let cleaned = text.replace(/\s*\(\[\{"@type".*$/s, "").trim();
+  cleaned = cleaned.replace(/^CreateAssignment:\s*generic::/i, "");
+  if (reasonMatch?.[1] && !cleaned.includes(reasonMatch[1])) {
+    cleaned += ` (${reasonMatch[1]})`;
+  }
+  return cleaned;
+}
+
+interface LogFormatState {
+  skipAllCandidatesList: boolean;
+  sawDeployError: boolean;
+}
+
+function formatColabLogLine(rawLine: string, verbose: boolean, st: LogFormatState): string | null {
+  const line = rawLine.replace(/\r$/, "");
+  if (!line.trim()) return null;
+
+  // Extract optional UTC timestamp prefix `[YYYY-MM-DD HH:MM:SS] `
+  let time: string | null = null;
+  let rest = line;
+  const tsMatch = line.match(/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*(.*)$/);
+  if (tsMatch) {
+    time = formatLocalTimeFromUtc(tsMatch[1]!);
+    rest = tsMatch[2]!;
+  }
+
+  // Skip duplicated candidate bullet block right after `[colab-api] All candidates failed:` unless verbose
+  if (!verbose && st.skipAllCandidatesList) {
+    if (/^\s*-\s+/.test(rest)) {
+      return null;
+    }
+    st.skipAllCandidatesList = false;
+  }
+
+  // [1/5] .. [5/5] deploy phases
+  const stepMatch = rest.match(/^\[(\d+\/\d+)\]\s*(.*)$/);
+  if (stepMatch) {
+    const step = stepMatch[1]!;
+    const msg = stepMatch[2]!;
+    if (step.startsWith("5/") || /Proxy LIVE/i.test(msg)) {
+      return formatLogRow(time, `step ${step}`, `${C.bold}${C.green}`, msg, `${C.bold}${C.green}`);
+    }
+    return formatLogRow(time, `step ${step}`, `${C.bold}${C.cyan}`, msg, `${C.bold}${C.white}`);
+  }
+
+  // Already running fast-path
+  if (/is already LIVE on /i.test(rest)) {
+    return formatLogRow(time ?? nowLocalTime(), "ready", `${C.bold}${C.green}`, rest, `${C.green}`);
+  }
+
+  // Daemon: Starting profile '...' (collapse ugly internal bash/meta-out/ssh-key unless --verbose)
+  const startMatch = rest.match(/^Starting profile '([^']+)':\s*(.*)$/);
+  if (startMatch) {
+    const prof = startMatch[1]!;
+    const cmdStr = startMatch[2]!;
+    if (verbose) {
+      return formatLogRow(time, "daemon", C.gray, rest, C.dim);
+    }
+    // Extract only user-relevant flags (drop --daemon-mode, --meta-out ..., --ssh-key ..., --preset ...)
+    const userFlags = cmdStr
+      .replace(/^bash\s+\S+\s*/, "")
+      .replace(/--daemon-mode\b/g, "")
+      .replace(/--meta-out\s+\S+/g, "")
+      .replace(/--ssh-key\s+\S+/g, "")
+      .replace(/--preset\s+\S+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const summary = userFlags
+      ? `starting ${C.bold}${prof}${C.reset}${C.dim} (${userFlags})`
+      : `starting ${C.bold}${prof}${C.reset}`;
+    return formatLogRow(time, "daemon", C.gray, summary, C.dim);
+  }
+
+  // Daemon: Deploy failed / activation error
+  const failMatch = rest.match(/^(?:Deploy failed|Deploy error|Post-deploy activation error):\s*(.*)$/i);
+  if (failMatch) {
+    st.sawDeployError = true;
+    return formatLogRow(time, "error", `${C.bold}${C.red}`, failMatch[1]!, `${C.bold}${C.red}`);
+  }
+
+  // [colab-api] category
+  const apiMatch = rest.match(/^\[colab-api\]\s*(.*)$/);
+  if (apiMatch) {
+    const msg = apiMatch[1]!;
+    if (!verbose && /^All candidates failed:?$/i.test(msg.trim())) {
+      st.skipAllCandidatesList = true;
+      return null;
+    }
+    const clean = verbose ? msg : cleanRpcNoise(msg);
+    if (/failed:/i.test(msg)) {
+      return formatLogRow(time, "colab-api", C.magenta, clean, C.yellow);
+    }
+    if (/Allocated|Reusing active/i.test(msg)) {
+      return formatLogRow(time, "colab-api", C.magenta, clean, C.cyan);
+    }
+    return formatLogRow(time, "colab-api", C.magenta, clean, C.dim);
+  }
+
+  // [ssh] category or SSH tunnel lifecycle
+  const sshMatch = rest.match(/^\[ssh\]\s*(.*)$/);
+  if (sshMatch) {
+    return formatLogRow(time, "ssh", C.blue, sshMatch[1]!, C.dim);
+  }
+  if (/^SSH tunnel /i.test(rest)) {
+    const isErr = /failed|exited unexpectedly/i.test(rest);
+    return formatLogRow(time, "ssh", isErr ? C.yellow : C.blue, rest, isErr ? C.yellow : C.dim);
+  }
+
+  // Remote sub-steps: `  -> ...`
+  const arrowMatch = rest.match(/^\s*->\s*(.*)$/);
+  if (arrowMatch) {
+    const msg = arrowMatch[1]!;
+    if (/READY!/i.test(msg)) {
+      return formatLogRow(time, "ready", `${C.bold}${C.green}`, `✓ ${msg}`, C.green);
+    }
+    if (/Downloading|Cached|Freeing/i.test(msg)) {
+      return formatLogRow(time, "download", C.gray, msg, C.dim);
+    }
+    return formatLogRow(time, "remote", C.gray, msg, C.dim);
+  }
+
+  // Indented key-value info lines from start*.sh (`      Allocated: ...`, `      Hardware: ...`)
+  const kvMatch = rest.match(/^\s{4,}(Allocated|Hardware|Note):\s*(.*)$/);
+  if (kvMatch) {
+    const key = kvMatch[1]!;
+    const val = kvMatch[2]!;
+    const color = key === "Note" ? C.yellow : C.cyan;
+    return formatLogRow(time, "info", color, `${C.bold}${key}:${C.reset} ${val}`);
+  }
+
+  // Explicit Error: lines from bash scripts
+  if (/^Error:/i.test(rest.trim())) {
+    return formatLogRow(time, "error", `${C.bold}${C.red}`, rest.replace(/^Error:\s*/i, ""), C.red);
+  }
+
+  // Daemon internal lines (timestamped)
+  if (time) {
+    if (/Recovered live|ready on http/i.test(rest)) {
+      return formatLogRow(time, "daemon", C.cyan, rest, C.dim);
+    }
+    return formatLogRow(time, "daemon", C.gray, rest, C.dim);
+  }
+
+  // Fallback: dimmed raw output (e.g. aria2c / nvidia-smi / uv lines)
+  return formatLogRow(null, "output", C.gray, rest.trim(), C.dim);
+}
+
+interface StartAttemptResult {
+  code: number;
+  retryable: boolean;
+  error?: string;
+}
+
+function isRetryableDeployError(msg: string): boolean {
+  if (/ADC auth failed|UNAUTHENTICATED|invalid_grant|does not match requested --gpu|Unknown option|Unknown profile|Unsupported --gpu|requires NVIDIA Blackwell/i.test(msg)) {
+    return false;
+  }
+  return /NO_RUNTIMES|resource_exhausted|deadline exceeded|Timed out|503|502|500|429|ECONNRESET|ECONNREFUSED|fetch failed|SSH tunnel failed/i.test(msg);
+}
+
+async function startColabOnce(
+  baseUrl: string,
+  profile: string,
+  extraArgs: string[],
+  verbose: boolean,
+): Promise<StartAttemptResult> {
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/_colab/up`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ profile, args: extraArgs }),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(formatLogRow(nowLocalTime(), "error", `${C.bold}${C.red}`, `Network error: ${msg}`, C.red));
+    return { code: 1, retryable: true, error: msg };
+  }
 
   if (res.status === 409) {
     const err = (await res.json().catch(() => ({}))) as any;
-    console.error(`${C.yellow}${err?.error || "Deploy already in progress."}${C.reset}`);
-    console.error(`Run: llm logs colab -f`);
-    return 1;
+    const msg = err?.error || "Deploy already in progress.";
+    console.error(formatLogRow(nowLocalTime(), "busy", `${C.bold}${C.yellow}`, msg, C.yellow));
+    console.error(formatLogRow(null, "hint", C.gray, "Run: llm logs colab -f", C.dim));
+    return { code: 1, retryable: false, error: msg };
   }
 
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "");
-    console.error(`${C.red}Colab start failed (HTTP ${res.status}): ${text}${C.reset}`);
-    return 1;
+    const msg = `HTTP ${res.status}: ${text}`;
+    console.error(formatLogRow(nowLocalTime(), "error", `${C.bold}${C.red}`, `Colab start failed (${msg})`, C.red));
+    return { code: 1, retryable: res.status >= 500 || res.status === 429, error: msg };
   }
 
   const reader = res.body.getReader();
@@ -432,6 +691,7 @@ async function startColab(cfg: ResolvedConfig, profile: string, extraArgs: strin
   let buf = "";
   let finalResult: { ok: boolean; error?: string; status?: any; already_running?: boolean } | null =
     null;
+  const fmtState: LogFormatState = { skipAllCandidatesList: false, sawDeployError: false };
 
   const processLine = (line: string) => {
     if (line.startsWith("__COLAB_RESULT__:")) {
@@ -442,7 +702,8 @@ async function startColab(cfg: ResolvedConfig, profile: string, extraArgs: strin
       }
       return;
     }
-    console.log(line);
+    const formatted = formatColabLogLine(line, verbose, fmtState);
+    if (formatted !== null) console.log(formatted);
   };
 
   while (true) {
@@ -456,10 +717,72 @@ async function startColab(cfg: ResolvedConfig, profile: string, extraArgs: strin
   if (buf.length > 0) processLine(buf);
 
   if (finalResult && !finalResult.ok) {
-    console.error(`${C.red}Deploy failed: ${finalResult.error || "unknown error"}${C.reset}`);
-    return 1;
+    const errMsg = finalResult.error || "unknown error";
+    if (!fmtState.sawDeployError) {
+      console.error(formatLogRow(nowLocalTime(), "error", `${C.bold}${C.red}`, errMsg, `${C.bold}${C.red}`));
+    }
+    return { code: 1, retryable: isRetryableDeployError(errMsg), error: errMsg };
   }
-  return 0;
+  return { code: 0, retryable: false };
+}
+
+async function startColab(
+  cfg: ResolvedConfig,
+  profile: string,
+  extraArgs: string[],
+  retryMax: number | null,
+  retryDelaySec: number,
+  verbose: boolean,
+): Promise<number> {
+  const baseUrl = requireColabUrl(cfg);
+  const maxAttempts = retryMax === null ? 1 : retryMax === Infinity ? Infinity : retryMax + 1;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1) {
+      const label =
+        maxAttempts === Infinity ? `attempt ${attempt}` : `attempt ${attempt}/${maxAttempts}`;
+      console.log("");
+      console.log(
+        formatLogRow(
+          nowLocalTime(),
+          "retry",
+          `${C.bold}${C.cyan}`,
+          `Retrying Colab '${profile}' (${label})`,
+          C.cyan,
+        ),
+      );
+    }
+
+    const res = await startColabOnce(baseUrl, profile, extraArgs, verbose);
+    if (res.code === 0) return 0;
+
+    if (attempt >= maxAttempts) {
+      return res.code;
+    }
+    if (!res.retryable) {
+      console.error(
+        formatLogRow(null, "retry", C.yellow, "Stopped retrying (non-retryable error)", C.dim),
+      );
+      return res.code;
+    }
+
+    const left =
+      maxAttempts === Infinity
+        ? "infinite retries"
+        : `${maxAttempts - attempt} retries left`;
+    console.log(
+      formatLogRow(
+        null,
+        "retry",
+        `${C.bold}${C.yellow}`,
+        `Waiting ${retryDelaySec}s before next attempt (${left}, Ctrl+C to stop)...`,
+        C.yellow,
+      ),
+    );
+    await Bun.sleep(retryDelaySec * 1000);
+  }
+
+  return 1;
 }
 
 async function stopColab(cfg: ResolvedConfig, session?: string): Promise<number> {
@@ -484,7 +807,7 @@ async function stopColab(cfg: ResolvedConfig, session?: string): Promise<number>
   return 0;
 }
 
-async function logsColab(cfg: ResolvedConfig, tail: number, follow: boolean): Promise<number> {
+async function logsColab(cfg: ResolvedConfig, tail: number, follow: boolean, verbose: boolean): Promise<number> {
   const baseUrl = requireColabUrl(cfg);
   const res = await fetch(`${baseUrl}/_colab/logs?tail=${tail}&follow=${follow ? "1" : "0"}`);
   if (!res.ok || !res.body) {
@@ -493,10 +816,22 @@ async function logsColab(cfg: ResolvedConfig, tail: number, follow: boolean): Pr
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+  let buf = "";
+  const fmtState: LogFormatState = { skipAllCandidatesList: false, sawDeployError: false };
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    process.stdout.write(decoder.decode(value, { stream: true }));
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      const formatted = formatColabLogLine(line, verbose, fmtState);
+      if (formatted !== null) console.log(formatted);
+    }
+  }
+  if (buf.length > 0) {
+    const formatted = formatColabLogLine(buf, verbose, fmtState);
+    if (formatted !== null) console.log(formatted);
   }
   return 0;
 }
@@ -595,15 +930,16 @@ async function cmdStart(cfg: ResolvedConfig, args: string[]): Promise<number> {
   }
 
   const backend = args[0]!.toLowerCase();
-  const parsed = extractModelFlag(args.slice(1));
+  const parsed = extractStartFlags(args.slice(1));
   if (parsed.error) {
     console.error(`Error: ${parsed.error}`);
     return 2;
   }
 
   if (backend === "strata") {
-    if (parsed.rest.length > 0) {
-      console.error(`Unknown options for 'llm start strata': ${parsed.rest.join(" ")}`);
+    if (parsed.rest.length > 0 || parsed.retryMax !== null) {
+      const bad = [...parsed.rest, ...(parsed.retryMax !== null ? ["--retry"] : [])];
+      console.error(`Unknown options for 'llm start strata': ${bad.join(" ")}`);
       return 2;
     }
     const reqModel = (parsed.model || "qwen4").toLowerCase();
@@ -630,7 +966,7 @@ async function cmdStart(cfg: ResolvedConfig, args: string[]): Promise<number> {
     if (!parsed.model) {
       console.log(`${C.dim}No --model specified; defaulting to '${profile}'${C.reset}`);
     }
-    return await startColab(cfg, profile, parsed.rest);
+    return await startColab(cfg, profile, parsed.rest, parsed.retryMax, parsed.retryDelaySec, parsed.verbose);
   }
 
   console.error(`Unknown backend '${args[0]}'. Expected: strata, colab`);
@@ -687,12 +1023,15 @@ async function cmdStop(cfg: ResolvedConfig, args: string[]): Promise<number> {
 async function cmdLogs(cfg: ResolvedConfig, args: string[]): Promise<number> {
   let target = "colab";
   let follow = false;
+  let verbose = false;
   let tail = 80;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "-f" || a === "--follow") {
       follow = true;
+    } else if (a === "-v" || a === "--verbose") {
+      verbose = true;
     } else if (a === "-n" || a === "--tail") {
       tail = Number(args[++i] || "80");
     } else if (a === "colab" || a === "strata") {
@@ -711,7 +1050,7 @@ async function cmdLogs(cfg: ResolvedConfig, args: string[]): Promise<number> {
     );
   }
 
-  return await logsColab(cfg, tail, follow);
+  return await logsColab(cfg, tail, follow, verbose);
 }
 
 async function cmdReconnect(cfg: ResolvedConfig): Promise<number> {
@@ -747,9 +1086,10 @@ function printHelp(): void {
 ${C.bold}Usage:${C.reset}
   llm [status]                                     Show Strata + Colab status, GPU & CCU balance
   llm start strata [--model qwen4]                 Start local Strata on desktop-866q781
-  llm start colab --model <name> [extra flags...]  Start/switch Colab model (extra flags forwarded)
+  llm start colab --model <name> [--retry [N]] [--retry-delay S] [extra flags...]
+                                                   Start/switch Colab model (retries on NO_RUNTIMES)
   llm stop [strata|colab|all]                      Stop backend (default: stop all running)
-  llm logs [colab|strata] [-f] [-n N]              View or follow logs (default: colab)
+  llm logs [colab|strata] [-f] [-n N] [-v]         View or follow logs (default: colab; -v = raw)
   llm reconnect                                    Reconnect Colab SSH tunnel
   llm ls                                           List backends, models, OpenCode IDs & endpoints
 
@@ -757,6 +1097,10 @@ ${C.bold}Examples:${C.reset}
   llm                                              Check everything
   llm start strata --model qwen4                   Boot local RTX 5070 Qwen4-35B
   llm start colab --model qwen4-35b --gpu G4       Boot Colab Qwen4-35B Basalt on G4
+  llm start colab --model qwen4-35b --gpu G4 --retry
+                                                   Retry every 15s until a G4 GPU frees up
+  llm start colab --model qwen4-35b --gpu G4 --retry 10 --retry-delay 20
+                                                   Retry up to 10 times with 20s pause
   llm start colab --model qwen4-125b --idle-min 60 Boot Colab Qwen4-125B with 60m idle timeout
   llm start colab --model muse                     Boot Colab Muse Glimmer 1.5 30B
   llm start colab --model gemma4                   Boot Colab Gemma 4 31B Heretic
