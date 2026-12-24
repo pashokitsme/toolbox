@@ -21,6 +21,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const IS_WIN = process.platform === "win32";
+const IS_LINUX = process.platform === "linux";
 const USE_COLOR =
   process.env.NO_COLOR === undefined &&
   (Boolean(process.stdout.isTTY) || process.env.FORCE_COLOR === "1");
@@ -60,11 +61,11 @@ const COLAB_BOOL_FLAGS = new Set([
   "--no-dflash",
 ]);
 
-const STRATA_MODEL_ALIASES: Record<string, { id: string; script: string }> = {
-  qwen4: { id: "qwen4", script: "start-qwen4.ps1" },
-  "qwen4-35b": { id: "qwen4", script: "start-qwen4.ps1" },
-  "35b": { id: "qwen4", script: "start-qwen4.ps1" },
-  "qwen4-35b-a3b-ud-q4_k_xl": { id: "qwen4", script: "start-qwen4.ps1" },
+const STRATA_MODEL_ALIASES: Record<string, { id: string; winScript: string; linuxScript: string }> = {
+  qwen4: { id: "qwen4", winScript: "start-qwen4.ps1", linuxScript: "start-qwen4.sh" },
+  "qwen4-35b": { id: "qwen4", winScript: "start-qwen4.ps1", linuxScript: "start-qwen4.sh" },
+  "35b": { id: "qwen4", winScript: "start-qwen4.ps1", linuxScript: "start-qwen4.sh" },
+  "qwen4-35b-a3b-ud-q4_k_xl": { id: "qwen4", winScript: "start-qwen4.ps1", linuxScript: "start-qwen4.sh" },
 };
 
 const COLAB_MODEL_ALIASES: Record<string, string> = {
@@ -98,7 +99,9 @@ interface ResolvedConfig {
   strataUrl: string;
   strataApiKey: string;
   strataSsh: string;
+  strataLinuxSsh: string;
   strataDir: string;
+  strataLinuxDir: string;
 }
 
 function stripV1(url: string): string {
@@ -136,14 +139,18 @@ function loadConfig(): ResolvedConfig {
     "";
 
   const strataSsh = process.env.LLM_STRATA_SSH || "desktop-866q781";
+  const strataLinuxSsh = process.env.LLM_STRATA_LINUX_SSH || "";
   const strataDir = process.env.LLM_STRATA_DIR || "H:\\Strata";
+  const strataLinuxDir = process.env.LLM_STRATA_LINUX_DIR || "/mnt/data/Strata";
 
   return {
     colabUrl: colabRaw ? stripV1(String(colabRaw)) : "",
     strataUrl: strataRaw ? stripV1(String(strataRaw)) : "",
     strataApiKey: String(strataApiKey || ""),
     strataSsh,
+    strataLinuxSsh,
     strataDir,
+    strataLinuxDir,
   };
 }
 
@@ -312,7 +319,10 @@ function extractStartFlags(args: string[]): StartFlags {
 interface TailscalePeerState {
   hostName: string;
   online: boolean;
+  os?: string;
   lastSeen?: string;
+  ip?: string;
+  servesVip?: boolean;
 }
 
 let cachedTsStatus: any | undefined;
@@ -370,19 +380,74 @@ function getTailscalePeer(urlOrHost: string): TailscalePeerState | null {
   };
 
   if (matches(st.Self)) {
-    return { hostName: String(st.Self.HostName || target), online: true };
+    const ips: string[] = Array.isArray(st.Self.TailscaleIPs) ? st.Self.TailscaleIPs : [];
+    const ipv4 = ips.find((ip) => ip.includes("."));
+    return {
+      hostName: String(st.Self.HostName || target),
+      online: true,
+      os: typeof st.Self.OS === "string" ? st.Self.OS.toLowerCase() : undefined,
+      ip: ipv4,
+    };
   }
 
   for (const peer of Object.values(st.Peer || {}) as any[]) {
     if (matches(peer)) {
+      const ips: string[] = Array.isArray(peer.TailscaleIPs) ? peer.TailscaleIPs : [];
+      const ipv4 = ips.find((ip) => ip.includes("."));
       return {
         hostName: String(peer.HostName || target),
         online: Boolean(peer.Online),
+        os: typeof peer.OS === "string" ? peer.OS.toLowerCase() : undefined,
         lastSeen: typeof peer.LastSeen === "string" ? peer.LastSeen : undefined,
+        ip: ipv4,
       };
     }
   }
   return null;
+}
+
+function findStrataPeers(cfg: ResolvedConfig): TailscalePeerState[] {
+  const st = getTailscaleStatusJson();
+  if (!st) return [];
+
+  let targetHost = "";
+  if (cfg.strataUrl) {
+    try {
+      targetHost = new URL(cfg.strataUrl).hostname.toLowerCase();
+    } catch {
+      targetHost = cfg.strataUrl.toLowerCase();
+    }
+  }
+  const vipPrefix = targetHost && targetHost.includes(".") ? `${targetHost}/32` : "";
+  const strataTag = process.env.LLM_STRATA_TAG || "tag:strata";
+
+  const found: TailscalePeerState[] = [];
+  for (const peer of Object.values(st.Peer || {}) as any[]) {
+    if (!peer || typeof peer !== "object") continue;
+    const ips: string[] = Array.isArray(peer.TailscaleIPs) ? peer.TailscaleIPs : [];
+    const allowed: string[] = Array.isArray(peer.AllowedIPs) ? peer.AllowedIPs : [];
+    const tags: string[] = Array.isArray(peer.Tags) ? peer.Tags : [];
+
+    const servesVip = Boolean(vipPrefix && allowed.includes(vipPrefix));
+    const matchesDirect = Boolean(targetHost && ips.includes(targetHost));
+    const hasTag = tags.includes(strataTag);
+
+    if (servesVip || matchesDirect || hasTag) {
+      const ipv4 = ips.find((ip) => ip.includes("."));
+      found.push({
+        hostName: String(peer.HostName || ipv4 || "strata"),
+        online: Boolean(peer.Online),
+        os: typeof peer.OS === "string" ? peer.OS.toLowerCase() : undefined,
+        lastSeen: typeof peer.LastSeen === "string" ? peer.LastSeen : undefined,
+        ip: ipv4,
+        servesVip,
+      });
+    }
+  }
+
+  // Prefer the peer actively serving the TailVIP, then any online peer
+  found.sort((a, b) => Number(Boolean(b.servesVip)) - Number(Boolean(a.servesVip)) || Number(b.online) - Number(a.online));
+  return found;
 }
 
 function formatLastSeen(iso?: string): string {
@@ -397,7 +462,7 @@ function formatLastSeen(iso?: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Strata backend (local Windows PowerShell or SSH to desktop-866q781)
+// Strata backend (local Windows/Linux or SSH to whichever Strata host is online)
 // ---------------------------------------------------------------------------
 
 interface StrataStatus {
@@ -409,19 +474,101 @@ interface StrataStatus {
   error?: string;
 }
 
+type StrataTarget =
+  | { kind: "local-win"; label: string }
+  | { kind: "local-linux"; label: string }
+  | { kind: "remote-win"; label: string; sshArgs: string[] }
+  | { kind: "remote-linux"; label: string; sshArgs: string[] }
+  | { kind: "offline"; message: string };
+
+function isLocalWinStrataHost(cfg: ResolvedConfig): boolean {
+  return IS_WIN && existsSync(`${cfg.strataDir}\\start-qwen4.ps1`);
+}
+
+function isLocalLinuxStrataHost(cfg: ResolvedConfig): boolean {
+  return IS_LINUX && existsSync(`${cfg.strataLinuxDir}/start-qwen4.sh`);
+}
+
+function buildSshArgsForPeer(peer: TailscalePeerState, fallbackAlias: string): string[] {
+  if (!peer.ip) return [fallbackAlias];
+  const keyPath = join(homedir(), ".ssh", "desktop-866q781");
+  const args: string[] = [];
+  if (existsSync(keyPath)) {
+    args.push("-i", keyPath, "-o", "IdentitiesOnly=yes");
+  }
+  const user = process.env.LLM_STRATA_USER || "me";
+  args.push(`${user}@${peer.ip}`);
+  return args;
+}
+
+function resolveStrataTarget(cfg: ResolvedConfig): StrataTarget {
+  if (isLocalWinStrataHost(cfg)) {
+    return { kind: "local-win", label: "localhost (Windows)" };
+  }
+  if (isLocalLinuxStrataHost(cfg)) {
+    return { kind: "local-linux", label: "localhost (Linux)" };
+  }
+
+  // Explicit SSH override takes precedence
+  if (process.env.LLM_STRATA_LINUX_SSH) {
+    return { kind: "remote-linux", label: cfg.strataLinuxSsh, sshArgs: [cfg.strataLinuxSsh] };
+  }
+  if (process.env.LLM_STRATA_SSH) {
+    return { kind: "remote-win", label: cfg.strataSsh, sshArgs: [cfg.strataSsh] };
+  }
+
+  const peers = findStrataPeers(cfg);
+  const active = peers.find((p) => p.online);
+  if (active) {
+    const isWin = active.os === "windows";
+    const sshArgs = buildSshArgsForPeer(active, cfg.strataSsh);
+    return isWin
+      ? { kind: "remote-win", label: active.hostName, sshArgs }
+      : { kind: "remote-linux", label: active.hostName, sshArgs };
+  }
+
+  if (peers.length > 0) {
+    const summary = peers
+      .map((p) => {
+        const seen = formatLastSeen(p.lastSeen);
+        return `${p.hostName} offline${seen ? ` (last seen ${seen})` : ""}`;
+      })
+      .join("; ");
+    return { kind: "offline", message: `Strata hosts offline in Tailscale: ${summary}.` };
+  }
+
+  return { kind: "remote-win", label: cfg.strataSsh, sshArgs: [cfg.strataSsh] };
+}
+
+function latestIso(values: Array<string | undefined>): string | undefined {
+  let best: string | undefined;
+  let bestTs = -Infinity;
+  for (const v of values) {
+    if (!v) continue;
+    const ts = Date.parse(v);
+    if (Number.isFinite(ts) && ts > bestTs) {
+      bestTs = ts;
+      best = v;
+    }
+  }
+  return best;
+}
+
 async function checkStrataStatus(cfg: ResolvedConfig): Promise<StrataStatus> {
   if (!cfg.strataUrl) {
     return { configured: false, online: false, models: [], error: "not configured" };
   }
-  const peer = getTailscalePeer(cfg.strataUrl);
-  if (peer && !peer.online) {
-    return {
-      configured: true,
-      online: false,
-      hostOffline: true,
-      lastSeen: peer.lastSeen,
-      models: [],
-    };
+  if (!isLocalWinStrataHost(cfg) && !isLocalLinuxStrataHost(cfg)) {
+    const peers = findStrataPeers(cfg);
+    if (peers.length > 0 && peers.every((p) => !p.online)) {
+      return {
+        configured: true,
+        online: false,
+        hostOffline: true,
+        lastSeen: latestIso(peers.map((p) => p.lastSeen)),
+        models: [],
+      };
+    }
   }
   const headers: Record<string, string> = {};
   if (cfg.strataApiKey) {
@@ -444,34 +591,36 @@ async function checkStrataStatus(cfg: ResolvedConfig): Promise<StrataStatus> {
   }
 }
 
-function isLocalStrataHost(cfg: ResolvedConfig): boolean {
-  return IS_WIN && existsSync(`${cfg.strataDir}\\start-qwen4.ps1`);
-}
-
-async function runStrataPowerShell(cfg: ResolvedConfig, psCommand: string): Promise<number> {
-  let cmd: string[];
-  if (isLocalStrataHost(cfg)) {
-    const pwsh = Bun.which("pwsh") || Bun.which("powershell.exe") || "powershell.exe";
-    cmd = [pwsh, "-NoProfile", "-Command", psCommand];
-  } else {
-    const peer = getTailscalePeer(cfg.strataUrl || cfg.strataSsh);
-    if (peer && !peer.online) {
-      const seen = formatLastSeen(peer.lastSeen);
-      console.error(
-        `${C.yellow}${peer.hostName} is offline in Tailscale${seen ? ` (last seen ${seen})` : ""}.${C.reset}`,
-      );
-      return 1;
-    }
-    const sshBin = IS_WIN ? Bun.which("ssh.exe") || "ssh" : Bun.which("ssh") || "ssh";
-    cmd = [sshBin, "-o", "ConnectTimeout=8", cfg.strataSsh, psCommand];
-  }
-
+async function spawnInherited(cmd: string[]): Promise<number> {
   const proc = Bun.spawn(cmd, {
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
   });
   return await proc.exited;
+}
+
+async function runStrataCommand(
+  cfg: ResolvedConfig,
+  psCommand: string,
+  shCommand: string,
+): Promise<number> {
+  const target = resolveStrataTarget(cfg);
+  if (target.kind === "offline") {
+    console.error(`${C.yellow}${target.message}${C.reset}`);
+    return 1;
+  }
+  if (target.kind === "local-win") {
+    const pwsh = Bun.which("pwsh") || Bun.which("powershell.exe") || "powershell.exe";
+    return await spawnInherited([pwsh, "-NoProfile", "-Command", psCommand]);
+  }
+  if (target.kind === "local-linux") {
+    const bash = Bun.which("bash") || "/bin/bash";
+    return await spawnInherited([bash, "-lc", shCommand]);
+  }
+  const sshBin = IS_WIN ? Bun.which("ssh.exe") || "ssh" : Bun.which("ssh") || "ssh";
+  const remoteCmd = target.kind === "remote-win" ? psCommand : shCommand;
+  return await spawnInherited([sshBin, "-o", "ConnectTimeout=8", ...target.sshArgs, remoteCmd]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,10 +1316,17 @@ Run ${C.cyan}llm start colab -h${C.reset} or ${C.cyan}llm start strata -h${C.res
       console.error(`Unknown Strata model '${parsed.model}'. Available: qwen4`);
       return 2;
     }
-    console.log(
-      `${C.cyan}Starting Strata (${spec.id}) on ${isLocalStrataHost(cfg) ? "localhost" : cfg.strataSsh}...${C.reset}`,
+    const target = resolveStrataTarget(cfg);
+    if (target.kind === "offline") {
+      console.error(`${C.yellow}${target.message}${C.reset}`);
+      return 1;
+    }
+    console.log(`${C.cyan}Starting Strata (${spec.id}) on ${target.label}...${C.reset}`);
+    return await runStrataCommand(
+      cfg,
+      `& '${cfg.strataDir}\\${spec.winScript}'`,
+      `'${cfg.strataLinuxDir}/${spec.linuxScript}'`,
     );
-    return await runStrataPowerShell(cfg, `& '${cfg.strataDir}\\${spec.script}'`);
   }
 
   if (backend === "colab") {
@@ -1201,7 +1357,11 @@ async function cmdStop(cfg: ResolvedConfig, args: string[]): Promise<number> {
   const target = (args[0] || "all").toLowerCase();
 
   if (target === "strata") {
-    return await runStrataPowerShell(cfg, `& '${cfg.strataDir}\\stop-qwen4.ps1'`);
+    return await runStrataCommand(
+      cfg,
+      `& '${cfg.strataDir}\\stop-qwen4.ps1'`,
+      `'${cfg.strataLinuxDir}/stop-qwen4.sh'`,
+    );
   }
 
   if (target === "colab") {
@@ -1216,7 +1376,11 @@ async function cmdStop(cfg: ResolvedConfig, args: string[]): Promise<number> {
     if (strata.online) {
       stoppedAny = true;
       console.log(`${C.cyan}Stopping Strata...${C.reset}`);
-      const code = await runStrataPowerShell(cfg, `& '${cfg.strataDir}\\stop-qwen4.ps1'`);
+      const code = await runStrataCommand(
+        cfg,
+        `& '${cfg.strataDir}\\stop-qwen4.ps1'`,
+        `'${cfg.strataLinuxDir}/stop-qwen4.sh'`,
+      );
       if (code !== 0) exitCode = code;
     }
 
@@ -1271,9 +1435,11 @@ async function cmdLogs(cfg: ResolvedConfig, args: string[]): Promise<number> {
 
   if (target === "strata") {
     const waitFlag = follow ? " -Wait" : "";
-    return await runStrataPowerShell(
+    const followFlag = follow ? " -f" : "";
+    return await runStrataCommand(
       cfg,
       `Get-Content '${cfg.strataDir}\\last-start.log' -Tail ${tail}${waitFlag}`,
+      `tail -n ${tail}${followFlag} '${cfg.strataLinuxDir}/last-start.log'`,
     );
   }
 
@@ -1301,8 +1467,11 @@ function cmdList(cfg: ResolvedConfig): number {
     );
   }
   console.log("");
+  const strataTarget = resolveStrataTarget(cfg);
+  const strataHostDesc =
+    strataTarget.kind === "offline" ? "offline" : strataTarget.label;
   console.log(`${C.bold}Resolved endpoints:${C.reset}`);
-  console.log(`  Strata: ${cfg.strataUrl || "(not configured)"}  ${C.dim}(ssh=${cfg.strataSsh})${C.reset}`);
+  console.log(`  Strata: ${cfg.strataUrl || "(not configured)"}  ${C.dim}(host=${strataHostDesc})${C.reset}`);
   console.log(`  Colab:  ${cfg.colabUrl || "(not configured)"}`);
   return 0;
 }
