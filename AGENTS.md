@@ -2,8 +2,9 @@
 
 Personal command-line tools and application configs that live on this machine.
 This checkout is the source of truth: `install.sh` only creates symlinks into
-`~/.local/bin`, `~/.config` and `~/.claude/skills`, so editing a file here
-changes the installed tool, config or skill immediately — there is no build or copy step to remember.
+`~/.local/bin`, `~/.config`, `~/.claude/skills` and `~/.gemini/config/plugins`,
+so editing a file here changes the installed tool, config, skill or plugin
+immediately — there is no build or copy step to remember.
 
 **Each tool's own `--help` is its documentation.** Flags, keys, environment
 variables and behavior belong there (or in the header comment for scripts
@@ -20,9 +21,10 @@ one-liner stopped being true.
 | `lib/<tool>/` | Multi-file tools with their own dependencies (`package.json`, lockfile, config). |
 | `config/<app>` | Application configs, one entry per `~/.config` name — a whole directory (`config/helix`) or a single file (`config/starship.toml`). |
 | `skills/<name>/` | Claude skills, one directory per skill with a `SKILL.md`. Linked into `~/.claude/skills`, so they apply in every project, not just this one. |
+| `plugins/<name>/` | Antigravity plugins, one directory per plugin with `plugin.json` (and optional `hooks.json`, `skills/`, `rules/`). Linked into `~/.gemini/config/plugins`. |
 | `iso/<image>/` | Bootable images built from this checkout. Not linked anywhere by `install.sh`; each has its own build script and workflow. |
 | `win/` | Windows-only utilities (e.g. `win/capslang`) with their own `install.ps1` and Mac cross-build/deploy helper `deploy.sh`. Not linked by `install.sh`. |
-| `install.sh` | Links `bin/*` into `$PREFIX/bin` (default `~/.local`), `config/*` into `$XDG_CONFIG_HOME` (default `~/.config`) and `skills/*` into `~/.claude/skills`, installs `lib/` dependencies, reports missing external commands. |
+| `install.sh` | Links `bin/*` into `$PREFIX/bin` (default `~/.local`), `config/*` into `$XDG_CONFIG_HOME` (default `~/.config`), `skills/*` into `~/.claude/skills` and `plugins/*` into `~/.gemini/config/plugins`, installs `lib/` dependencies, reports missing external commands. |
 
 Adding a tool: drop a single executable file in `bin/`, or put the package in
 `lib/<name>/` and symlink `bin/<name> -> ../lib/<name>/<entrypoint>`. Then
@@ -38,7 +40,7 @@ here.
 
 ## install.sh
 
-`bin/`, `config/` and `skills/` go through the same `link_tree`, so all three
+`bin/`, `config/`, `skills/` and `plugins/` go through the same `link_tree`, so all four
 behave the same way. `--force` is needed when something real (not a link) already sits on a
 target name — it may be the user's own copy, so it is moved to `<name>.bak`
 rather than deleted, and a `<name>.bak` already in the way stops the entry.

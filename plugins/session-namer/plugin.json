@@ -1,0 +1,7 @@
+{
+  "name": "session-namer",
+  "displayName": "Session Namer",
+  "version": "1.0.0",
+  "description": "Automatically names Antigravity sessions with Nerd Font v3 status glyphs (Running/Ask/Review/Done) using PreInvocation/Stop hooks and Gemini Helium.",
+  "author": "pashokitsme"
+}

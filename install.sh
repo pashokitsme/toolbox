@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Links every tool in bin/ into $PREFIX/bin (default ~/.local/bin), every
 # directory in config/ into $XDG_CONFIG_HOME (default ~/.config), every skill in
-# skills/ into ~/.claude/skills, and prepares whatever the multi-file tools in
-# lib/ need.
+# skills/ into ~/.claude/skills, every plugin in plugins/ into
+# ~/.gemini/config/plugins, and prepares whatever the multi-file tools in lib/
+# need.
 #
 # Usage:
 #   ./install.sh [options] [tool...]
@@ -17,6 +18,8 @@
 #       --no-config      Leave the config directory alone
 #       --skills-dir DIR Link skills into DIR instead of ~/.claude/skills
 #       --no-skills      Leave the skills directory alone
+#       --plugins-dir DIR Link Antigravity plugins into DIR instead of ~/.gemini/config/plugins
+#       --no-plugins     Leave the plugins directory alone
 #       --no-adoc        Skip installing adoc and its agent skill
 #       --no-private     Skip private external repos (e.g. avito)
 #       --repos-dir DIR  Clone private repos under DIR (default ~/.local/share/toolbox/repos)
@@ -32,6 +35,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 SKILLS_DIR="$HOME/.claude/skills"
+PLUGINS_DIR="$HOME/.gemini/config/plugins"
 PRIVATE_REPOS_DIR="${TOOLBOX_REPOS_DIR:-$HOME/.local/share/toolbox/repos}"
 PRIVATE_REPOS_DIR_EXPLICIT="${TOOLBOX_REPOS_DIR:+1}"
 DRY_RUN=0
@@ -39,6 +43,8 @@ FORCE=0
 UNINSTALL=0
 WITH_CONFIG=1
 WITH_SKILLS=1
+WITH_PLUGINS=1
+NO_PLUGINS=0
 WITH_ADOC=1
 WITH_PRIVATE=1
 ONLY_TOOLS=()
@@ -59,7 +65,7 @@ if [ -n "${TOOLBOX_PRIVATE_REPOS:-}" ]; then
 fi
 
 usage() {
-	sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -69,6 +75,10 @@ while [ $# -gt 0 ]; do
 	--uninstall) UNINSTALL=1 ;;
 	--no-config) WITH_CONFIG=0 ;;
 	--no-skills) WITH_SKILLS=0 ;;
+	--no-plugins)
+		WITH_PLUGINS=0
+		NO_PLUGINS=1
+		;;
 	--no-adoc) WITH_ADOC=0 ;;
 	--no-private) WITH_PRIVATE=0 ;;
 	--repos-dir)
@@ -97,6 +107,10 @@ while [ $# -gt 0 ]; do
 		;;
 	--skills-dir)
 		SKILLS_DIR="${2:?--skills-dir needs a directory}"
+		shift
+		;;
+	--plugins-dir)
+		PLUGINS_DIR="${2:?--plugins-dir needs a directory}"
 		shift
 		;;
 	-h | --help)
@@ -135,6 +149,7 @@ is_private_tool() { # is_private_tool <name>
 if [ "${#ONLY_TOOLS[@]}" -gt 0 ]; then
 	WITH_CONFIG=0
 	WITH_SKILLS=0
+	WITH_PLUGINS=0
 	WITH_ADOC=0
 	WITH_PRIVATE=0
 	for __t in "${ONLY_TOOLS[@]}"; do
@@ -142,8 +157,10 @@ if [ "${#ONLY_TOOLS[@]}" -gt 0 ]; then
 			WITH_ADOC=1
 		elif is_private_tool "$__t"; then
 			WITH_PRIVATE=1
+		elif [ -d "$REPO/plugins/$__t" ]; then
+			[ "$NO_PLUGINS" = 1 ] || WITH_PLUGINS=1
 		elif [ ! -e "$REPO/bin/$__t" ]; then
-			echo "install: unknown tool '$__t' (not in bin/)" >&2
+			echo "install: unknown tool '$__t' (not in bin/ or plugins/)" >&2
 			exit 2
 		fi
 	done
@@ -208,6 +225,15 @@ want_lib() { # want_lib <lib dir name>
 	return 1
 }
 
+want_plugin() { # want_plugin <plugin dir name>
+	[ "${#ONLY_TOOLS[@]}" -eq 0 ] && return 0
+	local plugin="$1" want
+	for want in "${ONLY_TOOLS[@]}"; do
+		[ "$plugin" = "$want" ] && return 0
+	done
+	return 1
+}
+
 want_private_repo() { # want_private_repo <repo name> <bins csv>
 	[ "${#ONLY_TOOLS[@]}" -eq 0 ] && return 0
 	local rname="$1" bins="$2" want pair bname
@@ -268,6 +294,9 @@ link_tree() { # link_tree <source dir> <destination dir> <what left behind means
 		[ -e "$target" ] || continue
 		name="$(basename "$target")"
 		if [ "$src" = "$REPO/bin" ] && ! want_bin "$name"; then
+			continue
+		fi
+		if [ "$src" = "$REPO/plugins" ] && ! want_plugin "$name"; then
 			continue
 		fi
 		if [ "$src" = "$REPO/bin" ] && [ "$name" = cargo-prune ]; then
@@ -445,18 +474,23 @@ install_private_repo() { # install_private_repo <name> <url> <bins csv> <skills 
 
 if [ "$UNINSTALL" = 1 ]; then
 	removed=0
-	unlink_tree() { # unlink_tree <directory>
-		say "removing links in $1 that point into $REPO"
+	unlink_tree() { # unlink_tree <directory> [filter: bin|plugin|all]
+		local dir="$1" kind="${2:-all}" link name
+		say "removing links in $dir that point into $REPO"
 		while IFS= read -r link; do
 			[ -n "$link" ] || continue
+			name="$(basename "$link")"
+			if [ "$kind" = bin ] && ! want_bin "$name"; then continue; fi
+			if [ "$kind" = plugin ] && ! want_plugin "$name"; then continue; fi
 			run rm "$link"
-			note "  removed  $(basename "$link")"
+			note "  removed  $name"
 			removed=$((removed + 1))
-		done <<<"$(ours "$1")"
+		done <<<"$(ours "$dir")"
 	}
-	unlink_tree "$BIN"
+	unlink_tree "$BIN" bin
 	if [ "$WITH_CONFIG" = 1 ]; then unlink_tree "$CONFIG_DIR"; fi
 	if [ "$WITH_SKILLS" = 1 ]; then unlink_tree "$SKILLS_DIR"; fi
+	if [ "$WITH_PLUGINS" = 1 ]; then unlink_tree "$PLUGINS_DIR" plugin; fi
 	say "done: $removed removed"
 	exit 0
 fi
@@ -486,6 +520,11 @@ fi
 if [ "$WITH_SKILLS" = 1 ] && [ -d "$REPO/skills" ]; then
 	say "linking skills from $REPO/skills into $SKILLS_DIR"
 	link_tree "$REPO/skills" "$SKILLS_DIR" "gone from skills/"
+fi
+
+if [ "$WITH_PLUGINS" = 1 ] && [ -d "$REPO/plugins" ]; then
+	say "linking plugins from $REPO/plugins into $PLUGINS_DIR"
+	link_tree "$REPO/plugins" "$PLUGINS_DIR" "gone from plugins/"
 fi
 
 # every lib/ entry with a package.json is a Bun package: its type definitions
@@ -557,7 +596,8 @@ if [ "${#ONLY_TOOLS[@]}" -eq 0 ]; then
 			say "  missing  $1 — $2"
 		fi
 	}
-	check bun "glab-mrs, adoc, avito, mcz, claude-guard"
+	check bun "glab-mrs, adoc, avito, mcz, claude-guard, session-namer"
+	check agy "session-namer"
 	check glab "glab-mrs"
 	check magick "mcz"
 	check ffmpeg "mcz"

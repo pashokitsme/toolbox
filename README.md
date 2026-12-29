@@ -1,9 +1,10 @@
 # toolbox
 
 Personal command-line tools and application configs. `install.sh` links `bin/*`
-into `~/.local/bin`, `config/*` into `~/.config` and `skills/*` into
-`~/.claude/skills`, so this checkout is the live copy — edit a file here and the
-installed tool, config or skill changes with it.
+into `~/.local/bin`, `config/*` into `~/.config`, `skills/*` into
+`~/.claude/skills` and `plugins/*` into `~/.gemini/config/plugins`, so this
+checkout is the live copy — edit a file here and the installed tool, config,
+skill or plugin changes with it.
 
 ```sh
 ./install.sh                    # link everything, install lib/ dependencies and adoc
@@ -15,6 +16,7 @@ installed tool, config or skill changes with it.
 ./install.sh --config-dir DIR   # link configs into DIR instead of ~/.config
 ./install.sh --no-config        # tools only, leave ~/.config alone
 ./install.sh --no-skills        # leave ~/.claude/skills alone
+./install.sh --no-plugins       # leave ~/.gemini/config/plugins alone
 ./install.sh --no-adoc          # skip adoc and its agent skill
 ./install.sh --no-private       # skip private external repos (e.g. avito)
 ./install.sh --repos-dir DIR    # clone private repos under DIR (default ~/.local/share/toolbox/repos)
@@ -34,6 +36,7 @@ installed tool, config or skill changes with it.
 - **`gxurl`** — A Gramax link in, the same page in the enterprise app (`-e`) or back in the regular one (`-r`), or the article's path inside the catalog (`-p`) out; addresses and the storage come from `GXURL_*` variables; a small picker asks which when none is given. Takes the link as an argument, from stdin or from the clipboard, and puts the result on the clipboard.
 - **`mcz`** — Shrinks photos and videos with ImageMagick and ffmpeg: pick them in a full-screen list or the macOS file dialog, or name them on the command line, and get `name.compressed.ext` beside each — EXIF dropped, color profile kept, and only when it came out smaller. Profiles `fast` and `small`, tuned in `mcz.toml`.
 - **`ofetch`** — Renders a page in the obscura headless browser and saves it as markdown (or text, html, links, assets), printing the file path and a preview rather than the whole document — so an agent can grep out the part it needs.
+- **`session-namer`** — Antigravity plugin + CLI that automatically names sessions as `<Glyph> <Project>: <Summary>` (Nerd Font v3 glyphs for `Running`, `Ask`, `Review`, `Done`, customizable in `config.json`) via `PreInvocation`/`Stop` hooks and Gemini Helium, with two-tier manual-rename protection, `--reformat`, `--batch-rename`, `--unlock` and `--rollback`.
 - **`cmdtab-reopen`** — macOS: ⌘Tab to an app with no open windows opens one, the way a click on its Dock icon does, instead of showing the bare desktop. A launchd agent; `cmdtab-reopen install` once.
 - **`cargo-prune`** — macOS/Linux: prunes stale duplicate Cargo build hashes (Cargo 1.100+ `build/<crate>/<hash>` layout) and old incremental compilation sessions while keeping the newest hash per `(crate, target, features, profile, rustflags)` warm; supports `--only-triple`, `--root`, `--keep`, `--dry-run`, plus `cargo-prune wrap -- <args...>` (aliased to `cargo` in `config/zsh/zshrc`) to prune the compiled target triple in the background after build/test/check commands without shadowing `cargo` on `PATH`. Skipped on Windows.
 - **`tauri-win`** — Runs `tauri dev` for the Gramax desktop app cross-compiled to Windows, with the app itself running in a Parallels VM.
@@ -57,6 +60,13 @@ so Claude picks it up in every project.
 
 - **`obscura`** — When to use the obscura headless browser and `ofetch` over `WebFetch`, `WebSearch` or Playwright, which of the 37 `browser_*` MCP tools to reach for and which of them are quietly broken, and the places obscura's own docs disagree with the shipped binary.
 - **`zword`** — Primary static reverse engineering workflow using the `zword` CLI ahead of Ghidra, Rizin, and REA for supported binaries, bytecode, Apple platforms, and Cortex-M firmware, with fallback boundaries and `--store` hygiene.
+
+## Plugins
+
+Every entry of `plugins/` is linked into `~/.gemini/config/plugins` under the
+same name, so Antigravity discovers it globally.
+
+- **`session-namer`** — Live status emoji + Russian summary auto-naming hooks (`PreInvocation` / `Stop`) backed by `agy -p --model gemini-helium-low`; reads optional project shorthand hints from `~/.gemini/project-shorthands.json` and stores runtime state in `~/.gemini/session-namer/`.
 
 ## Images
 
