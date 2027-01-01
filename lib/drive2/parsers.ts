@@ -143,6 +143,55 @@ export interface CarProfile {
 	logbookNextUrl?: string;
 }
 
+export type SearchItemKind = "logbook" | "blog" | "community" | "car" | "parts" | "other";
+
+export interface SearchHit {
+	id: string;
+	kind: SearchItemKind;
+	url: string;
+	title: string;
+	snippet: string;
+	date?: string;
+}
+
+export interface SearchPage {
+	items: SearchHit[];
+	nextUrl?: string;
+}
+
+export interface PartSearchHit {
+	title: string;
+	subtitle?: string;
+	brand?: string;
+	url: string;
+}
+
+export interface PartMention {
+	id: string;
+	kind: FeedPost["kind"];
+	url: string;
+	title: string;
+	category?: string;
+	date?: string;
+	likes: number;
+	comments: number;
+}
+
+export interface PartDetail {
+	title: string;
+	url: string;
+	mentions: PartMention[];
+}
+
+export function detectSearchKind(urlOrPath: string): SearchItemKind {
+	if (/\/l\/\d+/.test(urlOrPath)) return "logbook";
+	if (/\/b\/\d+/.test(urlOrPath)) return "blog";
+	if (/\/c\/\d+/.test(urlOrPath)) return "community";
+	if (/\/r\/[^/]+\/[^/]+\/\d+/.test(urlOrPath)) return "car";
+	if (/\/parts\//.test(urlOrPath)) return "parts";
+	return "other";
+}
+
 export function detectPostKind(urlOrPath: string): FeedPost["kind"] {
 	if (/\/l\/\d+/.test(urlOrPath)) return "logbook";
 	if (/\/b\/\d+/.test(urlOrPath)) return "blog";
@@ -688,6 +737,148 @@ export function parseCarProfile(html: string, url: string): CarProfile {
 		owner,
 		specs,
 		descriptionMarkdown,
+	};
+}
+
+function decodeYahooRedirectUrl(href: string): string {
+	const m = href.match(/\/RU=([^/]+)\/RK=/);
+	if (m) {
+		try {
+			return decodeURIComponent(m[1]!);
+		} catch {
+			return m[1]!;
+		}
+	}
+	return href;
+}
+
+/**
+ * Parse Yahoo Web Search HTML for `site:drive2.ru ...` queries.
+ */
+export function parseYahooSearch(html: string): SearchPage {
+	const root = parseHtml(html);
+	const cards = findAll(root, (e) => e.tag === "div" && hasClass(e, "algo"));
+	const items: SearchHit[] = [];
+	const seen = new Set<string>();
+
+	for (const card of cards) {
+		const link =
+			findFirst(card, (e) => e.tag === "a" && e.attrs["data-matarget"] === "algo") ||
+			findFirst(card, (e) => e.tag === "a" && Boolean(e.attrs.href));
+		if (!link?.attrs.href) continue;
+
+		const decodedUrl = decodeYahooRedirectUrl(link.attrs.href);
+		if (!/^https?:\/\/(?:www\.|m\.)?drive2\.(?:ru|com)\//i.test(decodedUrl)) continue;
+		const cleanUrl = decodedUrl.replace(/^http:\/\//i, "https://").replace(/^https:\/\/m\./i, "https://www.");
+		if (seen.has(cleanUrl)) continue;
+		seen.add(cleanUrl);
+
+		const h3 = findFirst(card, (e) => e.tag === "h3");
+		const title = cleanText(h3) || cleanText(link);
+
+		const compText = findFirst(card, (e) => hasClass(e, "compText"));
+		let date: string | undefined;
+		let snippet = "";
+		if (compText) {
+			const dateSpan = findFirst(compText, (e) => e.tag === "span" && hasClass(e, "fc-smoke"));
+			const rawDate = cleanText(dateSpan);
+			if (rawDate) {
+				date = rawDate.replace(/\s*[·•-]\s*$/, "").trim();
+			}
+			snippet = cleanText(compText);
+			if (rawDate && snippet.startsWith(rawDate)) {
+				snippet = snippet.slice(rawDate.length).replace(/^\s*[·•-]\s*/, "").trim();
+			}
+		}
+
+		items.push({
+			id: extractNumericId(cleanUrl),
+			kind: detectSearchKind(cleanUrl),
+			url: cleanUrl,
+			title: title || cleanUrl,
+			snippet,
+			date,
+		});
+	}
+
+	const nextLink = findFirst(root, (e) => e.tag === "a" && hasClass(e, "next") && Boolean(e.attrs.href));
+	const nextUrl = nextLink?.attrs.href;
+
+	return { items, nextUrl };
+}
+
+export function parsePartsSearch(html: string): PartSearchHit[] {
+	const root = parseHtml(html);
+	const links = findAll(
+		root,
+		(e) => e.tag === "a" && hasClass(e, "c-search-item") && Boolean(e.attrs.href?.startsWith("/parts/")),
+	);
+	const items: PartSearchHit[] = [];
+	const seen = new Set<string>();
+
+	for (const a of links) {
+		const url = resolveDrive2Url(a.attrs.href!);
+		if (seen.has(url)) continue;
+		seen.add(url);
+		const h3 = findFirst(a, (e) => e.tag === "h3");
+		const sub = findFirst(a, (e) => hasClass(e, "c-search-item__subtitle"));
+		const body = findFirst(a, (e) => hasClass(e, "c-search-item__body"));
+		items.push({
+			title: cleanText(h3) || cleanText(a),
+			subtitle: cleanText(sub) || undefined,
+			brand: cleanText(body) || undefined,
+			url,
+		});
+	}
+
+	return items;
+}
+
+export function parsePartDetail(html: string, url: string): PartDetail {
+	const root = parseHtml(html);
+	const title = getPageTitle(root);
+	const cards = findAll(root, (e) => hasClass(e, "c-post-card"));
+	const mentions: PartMention[] = [];
+	const seen = new Set<string>();
+
+	for (const card of cards) {
+		const cap = findFirst(card, (e) => hasClass(e, "c-post-card__caption"));
+		const link =
+			(cap && findFirst(cap, (e) => e.tag === "a" && Boolean(e.attrs.href))) ||
+			findFirst(card, (e) => e.tag === "a" && Boolean(e.attrs.href && /^\/[lbc]\/\d+/.test(e.attrs.href)));
+		if (!link?.attrs.href) continue;
+
+		const postUrl = resolveDrive2Url(link.attrs.href);
+		const id = extractNumericId(postUrl);
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+
+		const catEl = findFirst(card, (e) => hasClass(e, "c-post-card__category"));
+		const dateEl = findFirst(card, (e) => hasClass(e, "c-post-card__date"));
+		const likeEl = findFirst(card, (e) => e.tag === "like-button");
+		const commentsEl = findFirst(
+			card,
+			(e) => e.tag === "a" && Boolean(e.attrs.href?.includes("#comments")),
+		);
+
+		mentions.push({
+			id,
+			kind: detectPostKind(postUrl),
+			url: postUrl,
+			title: cleanText(link) || `Post #${id}`,
+			category: cleanText(catEl) || undefined,
+			date: dateEl?.attrs["data-tt"]
+				? normalizeSpace(dateEl.attrs["data-tt"])
+				: cleanText(dateEl) || undefined,
+			likes: parseIntLoose(likeEl?.attrs.count),
+			comments: parseIntLoose(cleanText(commentsEl)),
+		});
+	}
+
+	return {
+		title,
+		url: resolveDrive2Url(url),
+		mentions,
 	};
 }
 

@@ -69,7 +69,13 @@ function looksLikeJsChallengeOrEmpty(html: string): boolean {
 	const lower = html.toLowerCase();
 	if (lower.includes("ddos-guard") && !lower.includes("drive2.ru")) return true;
 	if (lower.includes("402 payment required")) return true;
-	if (!lower.includes("<main") && !lower.includes("c-post") && !lower.includes("c-car")) {
+	if (
+		!lower.includes("<main") &&
+		!lower.includes("c-post") &&
+		!lower.includes("c-car") &&
+		!lower.includes("algo-sr") &&
+		!lower.includes('id="web"')
+	) {
 		return true;
 	}
 	return false;

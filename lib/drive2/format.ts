@@ -9,7 +9,10 @@ import type {
 	FeedPost,
 	GenerationItem,
 	ModelItem,
+	PartDetail,
+	PartSearchHit,
 	PostDetail,
+	SearchHit,
 } from "./parsers.ts";
 import type { Drive2Topic } from "./topics.ts";
 
@@ -248,5 +251,74 @@ export function formatCarMarkdown(car: CarProfile, opts: { compact?: boolean } =
 		}
 	}
 
+	return lines.join("\n");
+}
+
+export function formatSearchText(
+	query: string,
+	items: SearchHit[],
+	opts: { compact?: boolean; pagesScanned?: number },
+): string {
+	const meta = [
+		`${items.length} results`,
+		opts.pagesScanned && opts.pagesScanned > 1 ? `${opts.pagesScanned} pages` : undefined,
+	]
+		.filter(Boolean)
+		.join(", ");
+	const lines = [`DRIVE2 search: "${query}" (${meta})`];
+	if (items.length === 0) {
+		lines.push("  No results found.");
+		return lines.join("\n");
+	}
+	for (const item of items) {
+		const idTag = item.id ? `[${item.id}] ` : "";
+		const tags = [item.kind !== "logbook" ? item.kind : undefined, item.date]
+			.filter(Boolean)
+			.join(" · ");
+		const tagStr = tags ? `  [${tags}]` : "";
+		lines.push("");
+		lines.push(`${idTag}${item.title}${tagStr}`);
+		if (!opts.compact && item.snippet) {
+			lines.push(`  ${item.snippet}`);
+		}
+		lines.push(`  ${item.url}`);
+	}
+	return lines.join("\n");
+}
+
+export function formatPartsText(
+	query: string,
+	hits: PartSearchHit[],
+	detail?: PartDetail,
+	opts: { limit?: number } = {},
+): string {
+	const lines: string[] = [];
+	if (hits.length > 0) {
+		lines.push(`DRIVE2 parts for "${query}" (${hits.length}):`);
+		for (const h of hits) {
+			const meta = [h.subtitle, h.brand].filter(Boolean).join(" · ");
+			lines.push(`  - ${h.title}${meta ? ` (${meta})` : ""}`);
+			lines.push(`    ${h.url}`);
+		}
+	}
+	if (detail) {
+		if (lines.length > 0) lines.push("");
+		const shown = opts.limit ? detail.mentions.slice(0, opts.limit) : detail.mentions;
+		lines.push(`${detail.title} — ${shown.length}/${detail.mentions.length} mentions (${detail.url})`);
+		for (const m of shown) {
+			const stats = [
+				m.likes > 0 ? `♥${m.likes}` : undefined,
+				m.comments > 0 ? `💬${m.comments}` : undefined,
+				m.date,
+			]
+				.filter(Boolean)
+				.join(" · ");
+			lines.push("");
+			lines.push(`[${m.id}] ${m.title}${stats ? `  [${stats}]` : ""}`);
+			if (m.category) lines.push(`  ${m.category}`);
+			lines.push(`  ${m.url}`);
+		}
+	}
+	if (lines.length === 0) return `No DRIVE2 parts found for "${query}".`;
 	return lines.join("\n");
 }

@@ -13,7 +13,9 @@ import {
 	formatGenerationsText,
 	formatJson,
 	formatModelsText,
+	formatPartsText,
 	formatPostMarkdown,
+	formatSearchText,
 	formatTopicsText,
 	type OutputFormat,
 } from "./format.ts";
@@ -26,8 +28,14 @@ import {
 	parseFeed,
 	parseGenerations,
 	parseModels,
+	parsePartDetail,
+	parsePartsSearch,
 	parsePost,
+	parseYahooSearch,
 	type FeedPost,
+	type PartDetail,
+	type SearchHit,
+	type SearchItemKind,
 } from "./parsers.ts";
 import {
 	ENGINE_MAP,
@@ -45,10 +53,12 @@ const BASE = "https://www.drive2.ru";
 const HELP = `drive2 — zero-login CLI for DRIVE2 (drive2.ru), powered by obscura --stealth.
 
 Usage:
-  drive2 cars [brand] [model] [gen] [options]    Browse /cars/ catalog (brands -> models -> generations -> cars)
-  drive2 exp <brand> [model] [gen] [options]     Browse & filter /experience/ logbooks (aliases: feed, logbooks)
+  drive2 search <query...> [options]             Full-text search across all of DRIVE2 (default if no subcommand matches)
+  drive2 part <code|oem|url> [options]           Search DRIVE2 /parts/ (OEM numbers & OBD-2 codes) and list owner posts
   drive2 read <url|id> [options]                 Read a post (/l/, /b/, /c/ or numeric ID) with comments & photos
   drive2 car <url> [options]                     Read a car profile (/r/...) and its logbook
+  drive2 cars [brand] [model] [gen] [options]    Browse /cars/ catalog (brands -> models -> generations -> cars)
+  drive2 exp <brand> [model] [gen] [options]     Browse /experience/ logbook feed by model/gen/topic (aliases: feed, logbooks)
   drive2 topics [filter] [options]               List/search all 107 DRIVE2 logbook topics offline
 
 Common options:
@@ -61,6 +71,19 @@ Common options:
   -v, --verbose                                  Log fetch details to stderr
   -h, --help                                     Show this help and exit
 
+Options for 'search':
+      --kind <logbook|blog|community|car|parts>  Restrict search to a specific DRIVE2 section (e.g. logbook -> /l/)
+  -g, --grep <pattern>                           Extra client-side filter on title+snippet (comma=AND, |=OR)
+      --pages <N>                                Result pages to fetch (default: 1, max: 5)
+      --limit <N>                                Max results to print (default: 10)
+      --delay <ms>                               Delay between pages in ms (default: 400)
+      --compact                                  Hide snippets in text output
+
+Options for 'part' (alias: parts):
+      --list                                     Only list matching part/OBD entries, do not fetch mentions
+  -g, --grep <pattern>                           Filter mentions by car/title (e.g. --grep "octavia|skoda")
+      --limit <N>                                Max mentions to print (default: 20)
+
 Options for 'exp' (logbooks feed) & 'car --logbook':
   -t, --topic <name|id>                          Filter by topic (repeatable or comma-separated, fuzzy Russian/aliases:
                                                  e.g. dsg, робот, чип, масло, свечи, подвеска, диагностика, тормоза)
@@ -68,7 +91,7 @@ Options for 'exp' (logbooks feed) & 'car --logbook':
       --transmission <type>                      механика | автомат | робот (dsg) | вариатор (cvt) | 1..4
       --drive <type>                             передний (fwd) | задний (rwd) | полный (awd) | 1..3
       --sort <new|likes|comments>                Sort order (default: new)
-  -g, --grep <pattern>                           Client-side filter on title+snippet (comma=AND, |=OR, case-insensitive)
+  -g, --grep <pattern>                           Client-side filter on recent feed cards (comma=AND, |=OR)
       --pages <N>                                Pages to scan (default: 1, or 3 when --grep is set; max 10)
       --limit <N>                                Max posts to print (default: 20)
       --cursor <url|token>                       Continue from previous page's "Next page" URL or ?to= token
@@ -88,14 +111,16 @@ Environment:
   DRIVE2_STATE_DIR                               State/cache/obscura storage dir (default: ~/.local/state/drive2)
 
 Examples:
-  drive2 cars skoda octavia                      # List Octavia generations (with g<id> codes)
-  drive2 exp skoda octavia a7 --topic dsg --sort likes
-  drive2 exp skoda g4179 --topic диагностика --grep "P2015|лямбда" --pages 5
-  drive2 exp skoda octavia a7 --engine бензин --transmission робот --grep "замена масла"
+  drive2 search "skoda octavia a7 лямбда"        # Full-text search across all DRIVE2 posts
+  drive2 "skoda octavia a7 замена масла dsg"     # Shorthand for 'drive2 search ...'
+  drive2 search "octavia a7 P2015" --kind logbook --pages 2
+  drive2 part P0135 --grep skoda                 # OBD-2 code mentions on DRIVE2 /parts/
+  drive2 part 06K105266J                         # OEM part number mentions on DRIVE2 /parts/
   drive2 read 680653224004292855                 # Read /l/680653224004292855/ with comments
-  drive2 read https://www.drive2.ru/l/680653224004292855/ --fetch-images 3 -o json
+  drive2 read 680653224004292855 --fetch-images 3 -o json
+  drive2 exp skoda octavia a7 --topic dsg --sort likes --limit 5
+  drive2 cars skoda octavia                      # List Octavia generations (with g<id> codes)
   drive2 car https://www.drive2.ru/r/skoda/octavia/1543513/ --grep "шумоизоляция"
-  drive2 topics тормоз                           # Offline lookup of matching topic names & IDs
 `;
 
 class CliUsageError extends Error {}
@@ -110,13 +135,14 @@ interface ParsedArgs {
 	timeoutSec: number;
 	verbose: boolean;
 	topics: string[];
+	kind?: SearchItemKind;
 	engine?: string;
 	transmission?: string;
 	drive?: string;
 	sort?: string;
 	grep?: string;
 	pages?: number;
-	limit: number;
+	limit?: number;
 	cursor?: string;
 	delayMs: number;
 	compact: boolean;
@@ -125,8 +151,26 @@ interface ParsedArgs {
 	fetchImages?: number;
 	imagesDir?: string;
 	noLogbook: boolean;
+	listOnly: boolean;
 	help: boolean;
 }
+
+const KNOWN_COMMANDS = new Set([
+	"search",
+	"s",
+	"part",
+	"parts",
+	"cars",
+	"catalog",
+	"exp",
+	"experience",
+	"feed",
+	"logbooks",
+	"read",
+	"post",
+	"car",
+	"topics",
+]);
 
 function parseIntFlag(flag: string, raw: string, min = 0): number {
 	if (!/^\d+$/.test(raw)) {
@@ -147,12 +191,12 @@ function parseCliArgs(argv: string[]): ParsedArgs {
 		timeoutSec: 30,
 		verbose: false,
 		topics: [],
-		limit: 20,
 		delayMs: 400,
 		compact: false,
 		noComments: false,
 		maxComments: 30,
 		noLogbook: false,
+		listOnly: false,
 		help: false,
 	};
 
@@ -202,6 +246,10 @@ function parseCliArgs(argv: string[]): ParsedArgs {
 			out.noLogbook = true;
 			continue;
 		}
+		if (arg === "--list") {
+			out.listOnly = true;
+			continue;
+		}
 		if (arg === "--json") {
 			out.output = "json";
 			continue;
@@ -221,6 +269,31 @@ function parseCliArgs(argv: string[]): ParsedArgs {
 				throw new CliUsageError(`Invalid --output '${val}' (use text|markdown|json|jsonl)`);
 			}
 			out.output = val as OutputFormat;
+			continue;
+		}
+		if (arg === "--kind" || arg.startsWith("--kind=")) {
+			const [val, ni] = takeVal(i, "--kind");
+			i = ni;
+			const map: Record<string, SearchItemKind> = {
+				logbook: "logbook",
+				l: "logbook",
+				post: "logbook",
+				blog: "blog",
+				b: "blog",
+				community: "community",
+				c: "community",
+				car: "car",
+				r: "car",
+				parts: "parts",
+				part: "parts",
+			};
+			const mapped = map[val.toLowerCase()];
+			if (!mapped) {
+				throw new CliUsageError(
+					`Invalid --kind '${val}' (use logbook|blog|community|car|parts)`,
+				);
+			}
+			out.kind = mapped;
 			continue;
 		}
 		if (arg === "--timeout" || arg.startsWith("--timeout=")) {
@@ -367,7 +440,6 @@ async function resolveBrandSlug(brandQuery: string, opts: FetchOptions): Promise
 	const brands = parseBrands(page.html);
 	const matched = matchCatalogItem(brands, brandQuery);
 	if (matched) return { slug: matched.slug, name: matched.name };
-	// Allow direct slug attempt if alphanumeric
 	if (/^[a-z0-9_-]+$/.test(clean)) return { slug: clean, name: brandQuery };
 	throw new CliUsageError(`Brand '${brandQuery}' not found. Run 'drive2 cars' to list brands.`);
 }
@@ -396,7 +468,6 @@ async function resolveExperienceTarget(
 	}
 
 	const second = positionals[1]!.trim();
-	// Direct model or generation ID like m2473 or g4179
 	if (/^[mg]\d+$/i.test(second)) {
 		const id = second.toLowerCase();
 		return {
@@ -405,7 +476,6 @@ async function resolveExperienceTarget(
 		};
 	}
 
-	// Resolve model from /cars/<brand>/
 	const brandPage = await fetchPage(`${BASE}/cars/${brand.slug}/`, {
 		...opts,
 		cacheTtlSec: 6 * 3600,
@@ -466,6 +536,7 @@ async function scanFeedPages(
 	pagesScanned: number;
 	totalBeforeGrep: number;
 }> {
+	const limit = args.limit ?? 20;
 	const maxPages = args.pages ?? (args.grep ? 3 : 1);
 	let currentUrl: string | undefined = startUrl;
 	let title = "";
@@ -481,7 +552,7 @@ async function scanFeedPages(
 		const feed = parseFeed(res.html);
 		if (feed.requiresLogin) {
 			throw new Error(
-				`DRIVE2 returned a login prompt for ${currentUrl}. Public browsing works on /cars/, /experience/<brand>/[m|g<id>]/, /l/, /b/, /c/, and /r/.`,
+				`DRIVE2 returned a login prompt for ${currentUrl}. Public browsing works on /cars/, /experience/<brand>/[m|g<id>]/, /parts/, /l/, /b/, /c/, and /r/.`,
 			);
 		}
 		if (!title) title = feed.title;
@@ -497,20 +568,168 @@ async function scanFeedPages(
 				if (!matchesGrep(hay, args.grep)) continue;
 			}
 			matched.push(item);
-			if (matched.length >= args.limit) break;
+			if (matched.length >= limit) break;
 		}
 
-		if (matched.length >= args.limit || !feed.nextUrl) break;
+		if (matched.length >= limit || !feed.nextUrl) break;
 		currentUrl = feed.nextUrl;
 	}
 
 	return {
 		title,
-		items: matched.slice(0, args.limit),
+		items: matched.slice(0, limit),
 		nextUrl,
 		pagesScanned,
 		totalBeforeGrep,
 	};
+}
+
+async function cmdSearch(args: ParsedArgs): Promise<void> {
+	const query = args.positionals.join(" ").trim();
+	if (!query) {
+		throw new CliUsageError(
+			'Missing search query. Example: drive2 search "skoda octavia a7 лямбда"',
+		);
+	}
+
+	const sitePrefixMap: Record<SearchItemKind, string> = {
+		logbook: "site:drive2.ru/l/",
+		blog: "site:drive2.ru/b/",
+		community: "site:drive2.ru/c/",
+		car: "site:drive2.ru/r/",
+		parts: "site:drive2.ru/parts/",
+		other: "site:drive2.ru",
+	};
+	const sitePrefix = args.kind ? sitePrefixMap[args.kind] : "site:drive2.ru";
+	const fullQuery = `${sitePrefix} ${query}`;
+
+	const fetchOpts = makeFetchOpts(args, 15 * 60);
+	const limit = args.limit ?? 10;
+	const maxPages = Math.min(5, args.pages ?? (limit > 7 ? 2 : 1));
+	const results: SearchHit[] = [];
+	const seen = new Set<string>();
+	let pagesScanned = 0;
+
+	let currentUrl: string | undefined = `https://search.yahoo.com/search?p=${encodeURIComponent(fullQuery)}`;
+
+	for (let p = 0; p < maxPages && currentUrl; p++) {
+		if (p > 0 && args.delayMs > 0) await sleep(args.delayMs);
+		const res = await fetchPage(currentUrl, fetchOpts);
+		const page = parseYahooSearch(res.html);
+		pagesScanned++;
+
+		for (const item of page.items) {
+			if (seen.has(item.url)) continue;
+			if (args.kind && item.kind !== args.kind) continue;
+			if (args.grep && !matchesGrep(`${item.title} ${item.snippet} ${item.url}`, args.grep)) {
+				continue;
+			}
+			seen.add(item.url);
+			results.push(item);
+			if (results.length >= limit) break;
+		}
+
+		if (results.length >= limit || page.items.length === 0) break;
+		currentUrl = page.nextUrl ?? `https://search.yahoo.com/search?p=${encodeURIComponent(fullQuery)}&b=${p * 7 + 8}`;
+	}
+
+	const fmt = args.output ?? "text";
+	if (fmt === "json") {
+		console.log(
+			formatJson(
+				{
+					query,
+					kind: args.kind ?? null,
+					pagesScanned,
+					items: results.slice(0, limit),
+				},
+				"json",
+			),
+		);
+	} else if (fmt === "jsonl") {
+		console.log(formatJson(results.slice(0, limit), "jsonl"));
+	} else {
+		console.log(
+			formatSearchText(query, results.slice(0, limit), {
+				compact: args.compact,
+				pagesScanned,
+			}),
+		);
+	}
+}
+
+async function cmdPart(args: ParsedArgs): Promise<void> {
+	const raw = args.positionals.join(" ").trim();
+	if (!raw) {
+		throw new CliUsageError(
+			"Missing part number, OBD code, or /parts/ URL. Example: drive2 part P0135",
+		);
+	}
+
+	const fetchOpts = makeFetchOpts(args, 30 * 60);
+	const limit = args.limit ?? 20;
+	const fmt = args.output ?? "text";
+
+	if (/^https?:\/\/[^/]*drive2\.(?:ru|com)\/parts\//i.test(raw) || raw.startsWith("/parts/")) {
+		const url = raw.startsWith("/") ? `${BASE}${raw}` : raw;
+		const res = await fetchPage(url, fetchOpts);
+		const detail = parsePartDetail(res.html, url);
+		if (args.grep) {
+			detail.mentions = detail.mentions.filter((m) =>
+				matchesGrep(`${m.title} ${m.category ?? ""}`, args.grep!),
+			);
+		}
+		if (fmt === "json" || fmt === "jsonl") {
+			console.log(
+				formatJson(
+					fmt === "jsonl" ? detail.mentions.slice(0, limit) : { ...detail, mentions: detail.mentions.slice(0, limit) },
+					fmt,
+				),
+			);
+		} else {
+			console.log(formatPartsText(raw, [], detail, { limit }));
+		}
+		return;
+	}
+
+	const searchUrl = `${BASE}/parts?query=${encodeURIComponent(raw)}`;
+	const searchRes = await fetchPage(searchUrl, fetchOpts);
+	const hits = parsePartsSearch(searchRes.html);
+
+	let detail: PartDetail | undefined;
+	if (!args.listOnly && hits.length > 0) {
+		// Prefer OBD-2 hit if query looks like an OBD fault code (e.g. P0135, B1168, U0100)
+		const isObd = /^[PBCU][0-9A-F]{4}$/i.test(raw);
+		const best =
+			(isObd && hits.find((h) => h.url.includes("/parts/obd-2/"))) ||
+			hits[0]!;
+		const detRes = await fetchPage(best.url, fetchOpts);
+		detail = parsePartDetail(detRes.html, best.url);
+		if (args.grep) {
+			detail.mentions = detail.mentions.filter((m) =>
+				matchesGrep(`${m.title} ${m.category ?? ""}`, args.grep!),
+			);
+		}
+	}
+
+	if (fmt === "json") {
+		console.log(
+			formatJson(
+				{
+					query: raw,
+					parts: hits,
+					detail: detail
+						? { ...detail, mentions: detail.mentions.slice(0, limit) }
+						: null,
+				},
+				"json",
+			),
+		);
+	} else if (fmt === "jsonl") {
+		console.log(formatJson(detail ? detail.mentions.slice(0, limit) : hits, "jsonl"));
+	} else {
+		console.log(formatPartsText(raw, hits, detail, { limit }));
+	}
 }
 
 async function cmdTopics(args: ParsedArgs): Promise<void> {
@@ -781,7 +1000,7 @@ async function main(): Promise<void> {
 		process.exit(0);
 	}
 
-	// Convenience: if user passes a direct drive2 URL as the first argument, auto-route
+	// Convenience 1: direct DRIVE2 URL auto-routing
 	if (/^https?:\/\/[^/]*drive2\.(?:ru|com)\//i.test(args.command)) {
 		const directUrl = args.command;
 		args.positionals.unshift(directUrl);
@@ -789,14 +1008,28 @@ async function main(): Promise<void> {
 			args.command = "read";
 		} else if (/\/r\//.test(directUrl)) {
 			args.command = "car";
+		} else if (/\/parts\//.test(directUrl)) {
+			args.command = "part";
 		} else if (/\/experience\//.test(directUrl)) {
 			args.command = "exp";
 		} else {
 			throw new CliUsageError(`Unsupported direct URL: ${directUrl}`);
 		}
+	} else if (!KNOWN_COMMANDS.has(args.command)) {
+		// Convenience 2: unknown first positional defaults to full-text search (like `avito <query>`)
+		args.positionals.unshift(args.command);
+		args.command = "search";
 	}
 
 	switch (args.command) {
+		case "search":
+		case "s":
+			await cmdSearch(args);
+			break;
+		case "part":
+		case "parts":
+			await cmdPart(args);
+			break;
 		case "cars":
 		case "catalog":
 			await cmdCars(args);
@@ -819,7 +1052,7 @@ async function main(): Promise<void> {
 			break;
 		default:
 			throw new CliUsageError(
-				`Unknown command '${args.command}'. Use: cars, exp, read, car, topics (or --help).`,
+				`Unknown command '${args.command}'. Use: search, part, read, car, cars, exp, topics (or --help).`,
 			);
 	}
 }

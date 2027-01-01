@@ -9,15 +9,21 @@ import {
 	parseFeed,
 	parseGenerations,
 	parseModels,
+	parsePartDetail,
+	parsePartsSearch,
 	parsePost,
+	parseYahooSearch,
 } from "./parsers.ts";
 import { resolveTopic, searchTopics } from "./topics.ts";
 
 describe("html helpers", () => {
-	test("decodes named, decimal, and hex entities", () => {
+	test("decodes named, decimal, hex, and Cyrillic HTML5 entities", () => {
 		expect(decodeEntities("129&#xA0;500&nbsp;км &mdash; &laquo;Октавия&raquo; &#128293;")).toBe(
 			"129 500 км — «Октавия» 🔥",
 		);
+		expect(
+			decodeEntities("&Pcy;&iecy;&rcy;&vcy;&acy;&yacy; &lcy;&yacy;&mcy;&bcy;&dcy;&acy;"),
+		).toBe("Первая лямбда");
 	});
 
 	test("converts DRIVE2 post HTML with figure and links to markdown", () => {
@@ -230,5 +236,58 @@ describe("feed, post, and car parsers", () => {
 		expect(car.specs.horsePower).toBe("180");
 		expect(car.logbookUrl).toBe("https://www.drive2.ru/r/skoda/octavia/1543513/logbook/");
 		expect(car.descriptionMarkdown).toBe("Приветствую в БЖ!");
+	});
+
+	test("parses Yahoo search results with RU redirect and Cyrillic entities", () => {
+		const html = `
+			<div id="web">
+				<div class="dd fst algo algo-sr">
+					<a data-matarget="algo" href="https://rd.search.yahoo.com/RV=2/RU=https%3a%2f%2fwww.drive2.ru%2fl%2f735005657178069373%2f/RK=0/RS=abc">
+						<h3 class="title">&Pcy;&iecy;&rcy;&vcy;&acy;&yacy; &lcy;&yacy;&mcy;&bcy;&dcy;&acy; &mdash; Skoda Octavia A7</h3>
+					</a>
+					<div class="compText"><p><span class="fc-smoke">Jun 3, 2026 · </span>Ищу способ понять, умирает ли <b>лямбда</b>.</p></div>
+				</div>
+				<a class="next" href="https://search.yahoo.com/search?p=test&amp;b=8">Next</a>
+			</div>
+		`;
+		const page = parseYahooSearch(html);
+		expect(page.items).toHaveLength(1);
+		expect(page.items[0]?.id).toBe("735005657178069373");
+		expect(page.items[0]?.kind).toBe("logbook");
+		expect(page.items[0]?.url).toBe("https://www.drive2.ru/l/735005657178069373/");
+		expect(page.items[0]?.title).toBe("Первая лямбда — Skoda Octavia A7");
+		expect(page.items[0]?.date).toBe("Jun 3, 2026");
+		expect(page.items[0]?.snippet).toBe("Ищу способ понять, умирает ли лямбда.");
+		expect(page.nextUrl).toBe("https://search.yahoo.com/search?p=test&b=8");
+	});
+
+	test("parses DRIVE2 /parts search and part detail mentions", () => {
+		const searchHtml = `
+			<a class="x-box c-search-item" href="/parts/obd-2/p0135/CgKfAEAAO8w">
+				<h3>P0135 Нагреватель датчика кислорода</h3>
+				<div class="c-search-item__subtitle">Артикул P0135</div>
+				<div class="c-search-item__body">Производитель OBD-II</div>
+			</a>
+		`;
+		const hits = parsePartsSearch(searchHtml);
+		expect(hits).toHaveLength(1);
+		expect(hits[0]?.url).toBe("https://www.drive2.ru/parts/obd-2/p0135/CgKfAEAAO8w");
+
+		const detailHtml = `
+			<h1>P0135 Нагреватель датчика кислорода</h1>
+			<div class="c-post-card">
+				<div class="c-post-card__caption"><a href="/l/646682712752541662/">Лямбда-зонд и электрика</a></div>
+				<div class="c-post-card__category">Skoda Octavia A7</div>
+				<like-button count="14"></like-button>
+				<a href="/l/646682712752541662/#comments">5</a>
+				<a class="c-post-card__date" data-tt="10 мая 2023">3 года</a>
+			</div>
+		`;
+		const det = parsePartDetail(detailHtml, "https://www.drive2.ru/parts/obd-2/p0135/CgKfAEAAO8w");
+		expect(det.mentions).toHaveLength(1);
+		expect(det.mentions[0]?.id).toBe("646682712752541662");
+		expect(det.mentions[0]?.likes).toBe(14);
+		expect(det.mentions[0]?.comments).toBe(5);
+		expect(det.mentions[0]?.category).toBe("Skoda Octavia A7");
 	});
 });
