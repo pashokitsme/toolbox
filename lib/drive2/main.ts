@@ -50,78 +50,171 @@ import { downloadImage, fetchPage, sleep, type FetchOptions } from "./transport.
 
 const BASE = "https://www.drive2.ru";
 
-const HELP = `drive2 — zero-login CLI for DRIVE2 (drive2.ru), powered by obscura --stealth.
+const HELP = `drive2 — поиск и чтение DRIVE2 (drive2.ru) без логина, через obscura.
 
-Usage:
-  drive2 search <query...> [options]             Full-text search across all of DRIVE2 (default if no subcommand matches)
-  drive2 part <code|oem|url> [options]           Search DRIVE2 /parts/ (OEM numbers & OBD-2 codes) and list owner posts
-  drive2 read <url|id> [options]                 Read a post (/l/, /b/, /c/ or numeric ID) with comments & photos
-  drive2 car <url> [options]                     Read a car profile (/r/...) and its logbook
-  drive2 cars [brand] [model] [gen] [options]    Browse /cars/ catalog (brands -> models -> generations -> cars)
-  drive2 exp <brand> [model] [gen] [options]     Browse /experience/ logbook feed by model/gen/topic (aliases: feed, logbooks)
-  drive2 topics [filter] [options]               List/search all 107 DRIVE2 logbook topics offline
+Команды:
+  drive2 "<запрос>"                         Полнотекстовый поиск по всему DRIVE2 (алиас: drive2 search)
+  drive2 part <артикул|OBD-код>             Поиск по /parts/ (OEM-номера, ошибки P0135 и т.д.) + посты БЖ
+  drive2 read <url|id>                      Прочитать запись (/l/, /b/, /c/) с комментариями и фото
+  drive2 car <url>                          Карточка машины (/r/...) и её бортжурнал
+  drive2 exp <марка> [модель] [поколение]   Лента бортжурналов модели с фильтрами (рубрика, КПП, мотор, топ)
+  drive2 cars [марка] [модель] [поколение]  Каталог марок, моделей и поколений
+  drive2 topics [фильтр]                    Список всех 107 рубрик БЖ для 'exp --topic' (офлайн)
 
-Common options:
-  -o, --output <text|markdown|json|jsonl>        Output format (default: text for lists, markdown for read/car)
-      --json / --jsonl / --markdown              Shorthand output flags
-      --render                                   Force full JS render via obscura (--dump html) instead of fast raw stealth
-      --no-stealth                               Disable obscura --stealth
-      --no-cache                                 Bypass 10-minute local HTML cache
-      --timeout <s>                              Request timeout in seconds (default: 30)
-  -v, --verbose                                  Log fetch details to stderr
-  -h, --help                                     Show this help and exit
+Примеры:
+  drive2 "skoda octavia a7 лямбда"
+  drive2 part P0135 --grep skoda
+  drive2 read 735005657178069373
+  drive2 exp skoda octavia a7 -t dsg --engine бензин --transmission робот --sort likes
+  drive2 car https://www.drive2.ru/r/skoda/octavia/1543513/
 
-Options for 'search':
-      --kind <logbook|blog|community|car|parts>  Restrict search to a specific DRIVE2 section (e.g. logbook -> /l/)
-  -g, --grep <pattern>                           Extra client-side filter on title+snippet (comma=AND, |=OR)
-      --pages <N>                                Result pages to fetch (default: 1, max: 5)
-      --limit <N>                                Max results to print (default: 10)
-      --delay <ms>                               Delay between pages in ms (default: 400)
-      --compact                                  Hide snippets in text output
-
-Options for 'part' (alias: parts):
-      --list                                     Only list matching part/OBD entries, do not fetch mentions
-  -g, --grep <pattern>                           Filter mentions by car/title (e.g. --grep "octavia|skoda")
-      --limit <N>                                Max mentions to print (default: 20)
-
-Options for 'exp' (logbooks feed) & 'car --logbook':
-  -t, --topic <name|id>                          Filter by topic (repeatable or comma-separated, fuzzy Russian/aliases:
-                                                 e.g. dsg, робот, чип, масло, свечи, подвеска, диагностика, тормоза)
-      --engine <type>                            бензин | дизель | гибрид | электро | 1..6
-      --transmission <type>                      механика | автомат | робот (dsg) | вариатор (cvt) | 1..4
-      --drive <type>                             передний (fwd) | задний (rwd) | полный (awd) | 1..3
-      --sort <new|likes|comments>                Sort order (default: new)
-  -g, --grep <pattern>                           Client-side filter on recent feed cards (comma=AND, |=OR)
-      --pages <N>                                Pages to scan (default: 1, or 3 when --grep is set; max 10)
-      --limit <N>                                Max posts to print (default: 20)
-      --cursor <url|token>                       Continue from previous page's "Next page" URL or ?to= token
-      --delay <ms>                               Delay between pages in ms (default: 400)
-      --compact                                  Hide snippets in text output
-
-Options for 'read' (post reader):
-      --no-comments                              Omit comments from output
-      --max-comments <N>                         Max comments to show in markdown/text (default: 30, 0 = all)
-      --fetch-images [N]                         Download first N full-res photos (default: 5) to --images-dir
-      --images-dir <dir>                         Directory for downloaded photos (default: $TMPDIR/drive2-images/<id>)
-
-Options for 'car':
-      --no-logbook                               Skip fetching the car's /logbook/ feed
-
-Environment:
-  DRIVE2_STATE_DIR                               State/cache/obscura storage dir (default: ~/.local/state/drive2)
-
-Examples:
-  drive2 search "skoda octavia a7 лямбда"        # Full-text search across all DRIVE2 posts
-  drive2 "skoda octavia a7 замена масла dsg"     # Shorthand for 'drive2 search ...'
-  drive2 search "octavia a7 P2015" --kind logbook --pages 2
-  drive2 part P0135 --grep skoda                 # OBD-2 code mentions on DRIVE2 /parts/
-  drive2 part 06K105266J                         # OEM part number mentions on DRIVE2 /parts/
-  drive2 read 680653224004292855                 # Read /l/680653224004292855/ with comments
-  drive2 read 680653224004292855 --fetch-images 3 -o json
-  drive2 exp skoda octavia a7 --topic dsg --sort likes --limit 5
-  drive2 cars skoda octavia                      # List Octavia generations (with g<id> codes)
-  drive2 car https://www.drive2.ru/r/skoda/octavia/1543513/ --grep "шумоизоляция"
+Подробные флаги каждой команды: drive2 <команда> --help  (например: drive2 exp --help)
 `;
+
+const COMMON_FLAGS_HELP = `Общие флаги:
+  -o, --output <text|markdown|json|jsonl>   Формат вывода (шорткаты: --json, --jsonl, --markdown)
+      --render                              Принудительный полный JS-рендер через obscura
+      --no-stealth                          Отключить obscura --stealth
+      --no-cache                            Игнорировать локальный кэш
+      --timeout <s>                         Таймаут запроса в секундах (по умолчанию: 30)
+  -v, --verbose                             Печатать детали запросов в stderr`;
+
+const COMMAND_HELP: Record<string, string> = {
+	search: `drive2 search <запрос...> [флаги]   (или просто: drive2 "<запрос>")
+
+Полнотекстовый поиск по всему индексу DRIVE2 без логина.
+
+Флаги:
+      --kind <logbook|blog|community|car|parts>  Искать только в разделе (logbook = /l/, blog = /b/, car = /r/)
+  -g, --grep <паттерн>                           Доп. фильтр по заголовку/сниппету (запятая = И, | = ИЛИ)
+      --pages <N>                                Сколько страниц выдачи загрузить (1..5)
+      --limit <N>                                Максимум результатов (по умолчанию: 10)
+      --delay <ms>                               Пауза между страницами в мс (по умолчанию: 400)
+      --compact                                  Без сниппетов
+
+${COMMON_FLAGS_HELP}
+
+Примеры:
+  drive2 "skoda octavia a7 лямбда"
+  drive2 search "skoda octavia a7 P2015" --kind logbook --limit 10
+  drive2 search "octavia a7 замена масла dsg" --pages 2 --json`,
+
+	part: `drive2 part <артикул|OBD-код|URL> [флаги]   (алиас: parts)
+
+Поиск по публичному разделу drive2.ru/parts/ (OEM-артикулы и OBD-2 коды) и список записей БЖ,
+где эта запчасть или ошибка упоминалась.
+
+Флаги:
+      --list                 Только список найденных карточек в /parts/, не загружать упоминания
+  -g, --grep <паттерн>       Фильтр упоминаний по модели/заголовку (например: --grep "skoda|octavia")
+      --limit <N>            Максимум упоминаний (по умолчанию: 20)
+
+${COMMON_FLAGS_HELP}
+
+Примеры:
+  drive2 part P0135
+  drive2 part P0135 --grep "skoda|octavia|kodiaq"
+  drive2 part 06K105266J --limit 10`,
+
+	read: `drive2 read <url|id> [флаги]   (алиас: post; можно передать просто URL: drive2 https://www.drive2.ru/l/...)
+
+Читает запись (/l/, /b/, /c/ или числовой ID) в чистый Markdown/JSON с комментариями и партномерами.
+
+Флаги:
+      --no-comments          Не выводить комментарии
+      --max-comments <N>     Сколько комментариев показать (по умолчанию: 30; 0 = все)
+      --fetch-images [N]     Скачать первые N полноразмерных фото (по умолчанию: 5)
+      --images-dir <dir>     Куда сохранять фото (по умолчанию: $TMPDIR/drive2-images/<id>)
+
+${COMMON_FLAGS_HELP}
+
+Примеры:
+  drive2 read 735005657178069373
+  drive2 read 680653224004292855 --max-comments 0
+  drive2 read 680653224004292855 --fetch-images 3 --json`,
+
+	car: `drive2 car <url> [флаги]
+
+Карточка машины (/r/<марка>/<модель>/<id>/) + её характеристики и бортжурнал.
+
+Флаги:
+      --no-logbook           Показать только профиль и характеристики, не грузить /logbook/
+  -g, --grep <паттерн>       Фильтр записей БЖ этой машины (запятая = И, | = ИЛИ)
+      --pages <N>            Сколько страниц БЖ просканировать (по умолчанию: 1, при --grep: 3; макс 10)
+      --limit <N>            Максимум записей БЖ (по умолчанию: 20)
+      --cursor <url|token>   Продолжить со следующей страницы БЖ
+      --compact              Без сниппетов
+
+${COMMON_FLAGS_HELP}
+
+Примеры:
+  drive2 car https://www.drive2.ru/r/skoda/octavia/1543513/
+  drive2 car https://www.drive2.ru/r/skoda/octavia/1543513/ --grep "шумоизоляция|акустик" --pages 5`,
+
+	exp: `drive2 exp <марка> [модель] [поколение] [флаги]   (алиасы: feed, logbooks)
+
+Лента бортжурналов модели (/experience/) с серверными фильтрами DRIVE2 —
+удобна для свежих или самых залайканных постов по конкретной рубрике и модификации.
+(Для поиска по произвольному тексту по всему сайту используй 'drive2 "<запрос>"'.)
+
+Аргументы:
+  <марка> [модель] [поколение]   Названия резолвятся автоматически (например: skoda octavia a7)
+                                 либо прямые коды из 'drive2 cars' (например: skoda g4179).
+
+Серверные фильтры DRIVE2:
+  -t, --topic <рубрика>          Рубрика БЖ (можно повторять или через запятую).
+                                 Понимает названия и шорткаты: dsg, робот, акпп, чип, масло,
+                                 свечи, тормоза, подвеска, электрика, диагностика, фары, климат.
+                                 Все 107 рубрик: drive2 topics [поиск]
+      --engine <тип>             Тип двигателя: бензин | дизель | гибрид | электро
+                                 (также: petrol, diesel, hybrid, ev)
+      --transmission <тип>       Коробка передач: механика | автомат | робот | вариатор
+                                 (также: мкпп, акпп, dsg, дсг, cvt)
+      --drive <тип>              Привод: передний | задний | полный
+                                 (также: fwd, rwd, awd, 4wd)
+      --sort <порядок>           Сортировка: new (новые) | likes (по лайкам) | comments (обсуждаемые)
+
+Пагинация и вывод:
+  -g, --grep <паттерн>           Локальный фильтр по загруженным карточкам (запятая = И, | = ИЛИ)
+      --pages <N>                Сколько страниц ленты загрузить (по умолчанию: 1; макс 10)
+      --limit <N>                Максимум постов (по умолчанию: 20)
+      --cursor <url|token>       Следующая страница (скопировать строку "Next page" из прошлого вывода)
+      --delay <ms>               Пауза между страницами в мс (по умолчанию: 400)
+      --compact                  Без сниппетов
+
+${COMMON_FLAGS_HELP}
+
+Примеры:
+  # Топ постов по DSG на Octavia A7
+  drive2 exp skoda octavia a7 -t dsg --sort likes --limit 5
+
+  # Только бензин + робот + передний привод, две рубрики сразу
+  drive2 exp skoda octavia a7 -t "свечи,моторное масло" --engine бензин --transmission робот --drive передний
+
+  # Посмотреть доступные рубрики перед запросом
+  drive2 topics тормоз`,
+
+	cars: `drive2 cars [марка] [модель] [поколение] [флаги]   (алиас: catalog)
+
+Каталог DRIVE2: без аргументов — все 211 марок; с маркой — модели; с моделью — поколения (g-коды) и машины.
+
+${COMMON_FLAGS_HELP}
+
+Примеры:
+  drive2 cars
+  drive2 cars skoda
+  drive2 cars skoda octavia
+  drive2 cars skoda octavia a7`,
+
+	topics: `drive2 topics [фильтр] [флаги]
+
+Офлайн-справочник всех 107 рубрик бортжурналов DRIVE2 для флага 'drive2 exp -t <рубрика>'.
+
+Примеры:
+  drive2 topics
+  drive2 topics тормоз
+  drive2 topics коробк --json`,
+};
 
 class CliUsageError extends Error {}
 
@@ -993,9 +1086,61 @@ async function cmdCar(args: ParsedArgs): Promise<void> {
 	}
 }
 
+function canonicalCommand(cmd: string): string {
+	switch (cmd) {
+		case "s":
+			return "search";
+		case "parts":
+			return "part";
+		case "catalog":
+			return "cars";
+		case "experience":
+		case "feed":
+		case "logbooks":
+			return "exp";
+		case "post":
+			return "read";
+		default:
+			return cmd;
+	}
+}
+
+function validateFlagsForCommand(cmd: string, args: ParsedArgs): void {
+	const expOnly: string[] = [];
+	if (args.topics.length > 0) expOnly.push("-t/--topic");
+	if (args.engine) expOnly.push("--engine");
+	if (args.transmission) expOnly.push("--transmission");
+	if (args.drive) expOnly.push("--drive");
+	if (args.sort) expOnly.push("--sort");
+
+	if (cmd !== "exp" && expOnly.length > 0) {
+		throw new CliUsageError(
+			`${expOnly.join(", ")} работают только с командой 'drive2 exp <марка> [модель] [поколение]'.\n` +
+				`Пример: drive2 exp skoda octavia a7 -t dsg --engine бензин --transmission робот --sort likes`,
+		);
+	}
+	if (cmd !== "search" && args.kind) {
+		throw new CliUsageError("--kind работает только с командой 'drive2 search'.");
+	}
+	if (cmd !== "part" && args.listOnly) {
+		throw new CliUsageError("--list работает только с командой 'drive2 part'.");
+	}
+	if (cmd !== "read" && (args.noComments || args.fetchImages !== undefined || args.imagesDir)) {
+		throw new CliUsageError("--no-comments / --fetch-images / --images-dir работают только с 'drive2 read'.");
+	}
+	if (cmd !== "car" && args.noLogbook) {
+		throw new CliUsageError("--no-logbook работает только с 'drive2 car'.");
+	}
+}
+
 async function main(): Promise<void> {
 	const args = parseCliArgs(process.argv.slice(2));
-	if (args.help || !args.command) {
+	if (args.help) {
+		const canon = canonicalCommand(args.command);
+		console.log((COMMAND_HELP[canon] ?? HELP).trimEnd());
+		process.exit(0);
+	}
+	if (!args.command) {
 		console.log(HELP.trimEnd());
 		process.exit(0);
 	}
@@ -1021,27 +1166,23 @@ async function main(): Promise<void> {
 		args.command = "search";
 	}
 
-	switch (args.command) {
+	const canon = canonicalCommand(args.command);
+	validateFlagsForCommand(canon, args);
+
+	switch (canon) {
 		case "search":
-		case "s":
 			await cmdSearch(args);
 			break;
 		case "part":
-		case "parts":
 			await cmdPart(args);
 			break;
 		case "cars":
-		case "catalog":
 			await cmdCars(args);
 			break;
 		case "exp":
-		case "experience":
-		case "feed":
-		case "logbooks":
 			await cmdExp(args);
 			break;
 		case "read":
-		case "post":
 			await cmdRead(args);
 			break;
 		case "car":
