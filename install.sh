@@ -596,7 +596,7 @@ if [ "${#ONLY_TOOLS[@]}" -eq 0 ]; then
 			say "  missing  $1 — $2"
 		fi
 	}
-	check bun "glab-mrs, adoc, avito, mcz, claude-guard, session-namer"
+	check bun "glab-mrs, adoc, avito, drive2, mcz, claude-guard, session-namer"
 	check agy "session-namer"
 	check glab "glab-mrs"
 	check magick "mcz"
@@ -604,7 +604,7 @@ if [ "${#ONLY_TOOLS[@]}" -eq 0 ]; then
 	check ffprobe "mcz"
 	check claude "git-ai-commit"
 	check git "git-ai-commit"
-	check obscura "ofetch"
+	check obscura "ofetch, drive2"
 	check shasum "ofetch"
 	check prlctl "tauri-win, prl-win-run"
 	check cargo "tauri-win"

@@ -1,0 +1,13 @@
+{
+	"name": "drive2",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"description": "Zero-login CLI for browsing DRIVE2 car catalog, logbooks (/experience), posts (/l, /b, /c) with comments, and car pages (/r) via obscura",
+	"bin": {
+		"drive2": "./main.ts"
+	},
+	"devDependencies": {
+		"@types/bun": "latest"
+	}
+}
